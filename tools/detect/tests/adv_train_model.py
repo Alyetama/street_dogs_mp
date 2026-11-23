@@ -6,10 +6,28 @@ check that needs one is a check nobody runs -- so this drives everything up to
 the moment ultralytics is handed the parameters, plus the record written
 afterwards, which is where every mistake this file can make actually lives.
 
-THE PARAMETERS ARE NOT A LIST IN THE SOURCE. They are read out of the newest
-run's args.yaml, so the next run starts from whatever the last good one was
-launched with. A hardcoded list would be right until somebody trains a better
-run and silently wrong after that.
+THE PARAMETERS ARE NOT A LIST IN THE SOURCE. They are read out of the
+promoted run's args.yaml (the best-scoring run's when none is promoted), so
+the next run starts from whatever the shipping model was launched with. A
+hardcoded list would be right until somebody trains a better run and
+silently wrong after that.
+
+THE RECIPES OF THE PROMOTED MODELS (2026-11-22), each checked and then broken
+on purpose in a copy of train_model.py (a mutant) that the check must catch:
+  r1  the recipe is pinned to the promoted run, over a better-scoring one,
+      and the form says which rule picked it
+  r2  the detector starts from the promoted checkpoint, and falls back --
+      saying so -- when it is not on this machine
+  r3  the dog-bin gate still starts from its base network
+  r4  pretrained=<path> is refused, pointing at the weights selector
+  r5  the leash form is the ViT recipe out of the promoted model's
+      summary.json, in the shape the page draws
+  r6  the ViT recipe refuses what it cannot train (framing, stop_at, keys)
+  r7  a ViT run is launched as vit_python train_leash_vit.py, its output
+      streamed and its exit status returned, without LD_LIBRARY_PATH
+  r8  a ViT run is never resumable; a YOLO leash run still is
+  r9  --weights is refused for the ViT trainer
+  r10 a leash dataset with no pad050/ crops is refused for the ViT trainer
 
 THE KEYS ARE ULTRALYTICS' OWN. Checked against DEFAULT_CFG_DICT in the
 installed version rather than against the documentation page, which describes
@@ -846,9 +864,9 @@ def promoted_fallback_checks(bad, tm):
         elif got.get('epochs') != '500':
             bad.append('the promoted recipe came back wrong: %r'
                        % (got.get('epochs'),))
-        # ...and a run in the project directory takes the slot by SCORING
-        # better, not by being newer: the promoted run reached 0.9, and a
-        # fresh run that reached 0.5 is a worse recipe however recent it is.
+        # ...and a run in the project directory does not take the slot by
+        # being newer: the promoted run reached 0.9, and a fresh run that
+        # reached 0.5 is a worse recipe however recent it is.
         newer = os.path.join(tmp, 'runs', 'classify', 'dog-bin', 'dogbin_zz_newer')
         os.makedirs(os.path.join(newer, 'weights'))
         open(os.path.join(newer, 'weights', 'best.pt'), 'w').close()
@@ -860,12 +878,18 @@ def promoted_fallback_checks(bad, tm):
         if not src or name not in src:
             bad.append('a newer run that scored 0.5 took the recipe from the '
                        'promoted run that scored 0.9: %r' % (src,))
+        # NOR BY SCORING BETTER (2026-11-22: the recipe is pinned to the
+        # promoted run). A higher number in a run's own results.csv is on its
+        # own val set; the promoted model is a judgement in best_models.json,
+        # and "train again" means train the way THAT was trained.
         with open(os.path.join(newer, 'results.csv'), 'w') as fh:
             fh.write('epoch,metrics/accuracy_top1\n1,0.95\n')
-        got, src, _ = tm.last_args('dogbin')
-        if not src or 'dogbin_zz_newer' not in src:
-            bad.append('a run that beat the promoted model still lost to it: '
-                       '%r' % (src,))
+        got, src, label = tm.last_args('dogbin')
+        if not src or name not in src:
+            bad.append('a run that out-scored the promoted model on its own '
+                       'val set took the recipe from it: %r' % (src,))
+        elif label != 'the promoted run':
+            bad.append('the promoted recipe is labelled %r' % (label,))
     finally:
         if old_root is None:
             os.environ.pop('TRAINING_ROOT', None)
@@ -953,6 +977,829 @@ def comet_checks(bad, tm):
                        'best_models.json does not track' % (family, ours))
 
 
+# ── the recipes of the promoted models ─────────────────────────────────────
+# Every check below runs inside a FIXTURE: a temporary training root and a
+# temporary best_models.json (tm.REGISTRY), so what is graded is the rule,
+# not whatever happens to be promoted today -- and nothing here can read,
+# let alone write, a real run.
+
+FX_RECIPE = {'framing': 'pad050', 'res': 224, 'unfreeze': 2, 'epochs': 9,
+             'batch': 8, 'lr_head': 0.002, 'lr_backbone': 3e-05,
+             'layer_decay': 0.7, 'wd': 0.04, 'warmup_epochs': 0.5,
+             'clip': 2.0, 'head_dropout': 0.2, 'seed': 7, 'cpu_amp': False,
+             'limit': 0}
+
+FAKE_VIT_PY = ('#!/bin/sh\n'
+               'echo "PROGRESS 1 2 fixture epoch"\n'
+               'echo "ARGV $*"\n'
+               'echo "LD=${LD_LIBRARY_PATH-unset}"\n'
+               'exit 3\n')
+
+
+class Fixture:
+    """A training root and a registry, pointed at by one train_model module
+    (the real one, or a mutant) for as long as the `with` lasts."""
+
+    def __init__(self, tm):
+        self.tm = tm
+        self.tmp = tempfile.mkdtemp(prefix='adv_tm_recipe_')
+        self.root = os.path.join(self.tmp, 'root')
+        r = self.root
+        det = os.path.join(r, 'runs', 'detect', 'dogdetection')
+        # the promoted detector run, which scored WORSE on its own val set
+        # than a later run did -- and is still the recipe
+        self._run(det, 'promo_run', 'epochs: 25\nlr0: 0.002\nmodel: %s\n'
+                  % os.path.join(r, 'elsewhere', 'weights', 'best.pt'),
+                  'metrics/mAP50-95(B)', '0.40', mtime=1)
+        self._run(det, 'better_run', 'epochs: 300\nlr0: 0.01\n',
+                  'metrics/mAP50-95(B)', '0.60')
+        self.promo_pt = os.path.join(r, 'promoted_detector.pt')
+        with open(self.promo_pt, 'wb') as fh:
+            fh.write(b'the promoted detector, in a fixture')
+        gate = os.path.join(r, 'runs', 'classify', 'dog-bin')
+        self._run(gate, 'gate_run', 'epochs: 500\nmodel: yolo26x-cls.pt\n',
+                  'metrics/accuracy_top1', '0.9')
+        os.makedirs(os.path.join(gate, 'gate_run', 'weights'))
+        open(os.path.join(gate, 'gate_run', 'weights', 'best.pt'),
+             'w').close()
+        # the promoted ViT model's directory; args and recipe DISAGREE on
+        # lr_head, and the recipe is the one that trained it
+        self.vit = os.path.join(r, 'leash-models', 'fixture_vit')
+        os.makedirs(self.vit)
+        args = dict(FX_RECIPE, lr_head=0.5, stop_at=3, final=True,
+                    device='cuda', workers=3)
+        with open(os.path.join(self.vit, 'summary.json'), 'w') as fh:
+            json.dump({'recipe': FX_RECIPE, 'args': args, 'stop_at': 3,
+                       'model_id': 'facebook/dinov3-fixture',
+                       'transformers': '0.fixture'}, fh)
+        for name, pad in (('leash_fx', True), ('leash_nopad', False)):
+            d = os.path.join(r, name)
+            os.makedirs(os.path.join(d, 'train', 'leashed'))
+            os.makedirs(os.path.join(d, 'bundle'))
+            if pad:
+                os.makedirs(os.path.join(d, 'pad050', 'train', 'leashed'))
+            with open(os.path.join(d, 'bundle', 'manifest.json'), 'w') as fh:
+                json.dump({'family': 'leash', 'counts': {'total': 0}}, fh)
+        self.trainer = os.path.join(self.tmp, 'train_leash_vit.py')
+        with open(self.trainer, 'w') as fh:
+            fh.write('# the ViT trainer, as far as the launcher can tell\n')
+        self.fakepy = os.path.join(self.tmp, 'fake_vit_python')
+        with open(self.fakepy, 'w') as fh:
+            fh.write(FAKE_VIT_PY)
+        os.chmod(self.fakepy, 0o755)
+        self.registry = os.path.join(self.tmp, 'best_models.json')
+        self.write_registry()
+
+    @staticmethod
+    def _run(proj, name, args, col, value, mtime=None):
+        run = os.path.join(proj, name)
+        os.makedirs(run)
+        with open(os.path.join(run, 'args.yaml'), 'w') as fh:
+            fh.write(args)
+        with open(os.path.join(run, 'results.csv'), 'w') as fh:
+            fh.write('epoch,%s\n1,%s\n' % (col, value))
+        if mtime:
+            os.utime(os.path.join(run, 'args.yaml'), (mtime, mtime))
+
+    def write_registry(self, det=None, gate=None, leash=None):
+        doc = {'projects': {
+            'dogdetection': {'best': det if det is not None else {
+                'run': 'promo_run', 'weights': self.promo_pt}},
+            # absolute, so a mutant -- whose REPO is a temp dir -- resolves
+            # it exactly as the real module does
+            'dog-bin': {'best': gate if gate is not None else {
+                'run': 'gate_run',
+                'weights': os.path.join(self.root, 'runs', 'classify',
+                                        'dog-bin', 'gate_run', 'weights',
+                                        'best.pt')}},
+            'leash-models': {'best': leash if leash is not None else {
+                'run': 'fixture_vit', 'trainer': 'vit',
+                'vit_model': 'leash-models/fixture_vit',
+                'dataset': 'leash_fx'}}}}
+        with open(self.registry, 'w') as fh:
+            json.dump(doc, fh)
+
+    def env(self, **extra):
+        return dict(os.environ, TRAINING_ROOT=self.root,
+                    VIT_PYTHON=self.fakepy, **extra)
+
+    def __enter__(self):
+        self.saved = {k: os.environ.get(k)
+                      for k in ('TRAINING_ROOT', 'VIT_PYTHON')}
+        os.environ['TRAINING_ROOT'] = self.root
+        os.environ['VIT_PYTHON'] = self.fakepy
+        self.saved_mod = (self.tm.REGISTRY, self.tm.VIT_TRAINER)
+        self.tm.REGISTRY, self.tm.VIT_TRAINER = self.registry, self.trainer
+        return self
+
+    def __exit__(self, *exc):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tm.REGISTRY, self.tm.VIT_TRAINER = self.saved_mod
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        return False
+
+    def probe(self, py, body, **env):
+        """Run `body` in `py` against THIS module's source (a mutant's, when
+        the module is one), inside the fixture. The last JSON line wins."""
+        code = ('import importlib.util, json, sys\n'
+                'sys.path.insert(0, %r)\n'
+                'spec = importlib.util.spec_from_file_location('
+                '"train_model", %r)\n'
+                't = importlib.util.module_from_spec(spec)\n'
+                'sys.modules["train_model"] = t\n'
+                'spec.loader.exec_module(t)\n'
+                't.REGISTRY, t.VIT_TRAINER = %r, %r\n'
+                % (DETECT, self.tm.__file__, self.registry, self.trainer)
+                ) + body
+        return subprocess.run([py, '-c', code], capture_output=True,
+                              text=True, timeout=300, env=self.env(**env))
+
+
+def _quiet():
+    """An in-process dry run prints its plan; the checks read the return."""
+    import contextlib
+    import io
+    return contextlib.redirect_stdout(io.StringIO())
+
+
+def _last_json(out):
+    for line in reversed((out.stdout or '').splitlines()):
+        if line.startswith(('{', '[')):
+            try:
+                return json.loads(line)
+            except ValueError:
+                return None
+    return None
+
+
+def c_recipe_pin(tm, py):
+    """r1 the promoted run's recipe, over a better-scoring run."""
+    bad = []
+    with Fixture(tm) as fx:
+        got, src, label = tm.last_args('dogdet')
+        if not src or 'promo_run' not in src:
+            bad.append('the recipe came from %r, not the promoted run that '
+                       'best_models.json names' % (src,))
+        elif got.get('epochs') != '25':
+            bad.append('the promoted recipe read back wrong: %r' % (got,))
+        if tm.inherited_why(label, src) != 'promoted run':
+            bad.append('the form would say the recipe came from %r'
+                       % (tm.inherited_why(label, src),))
+        # a registry naming a run that is not here: the best score decides,
+        # and the form says that is what happened
+        fx.write_registry(det={'run': 'not_on_this_machine',
+                               'weights': 'data/engines/nowhere.pt'})
+        got, src, label = tm.last_args('dogdet')
+        if not src or 'better_run' not in src:
+            bad.append('with no promoted run here the recipe came from %r, '
+                       'not the best-scoring run' % (src,))
+        if tm.inherited_why(label, src) != \
+                'best-scoring run (no promoted run found)':
+            bad.append('the fallback is labelled %r'
+                       % (tm.inherited_why(label, src),))
+        # ...and the form carries it (needs ultralytics, for the tables)
+        if py:
+            fx.write_registry()
+            out = fx.probe(py, 'print(json.dumps(t.show_defaults("dogdet")))')
+            doc = _last_json(out) or {}
+            if doc.get('inherited_why') != 'promoted run' or \
+                    'promo_run' not in str(doc.get('inherited_from')):
+                bad.append('--show-defaults says %r / %r'
+                           % (doc.get('inherited_from'),
+                              doc.get('inherited_why') or
+                              (out.stderr or '')[-200:]))
+            shown = {f['key']: f['value'] for f in doc.get('fields', ())}
+            if shown.get('epochs') != 25:
+                bad.append('the form offers epochs %r, not the promoted '
+                           "run's 25" % (shown.get('epochs'),))
+    return bad
+
+
+def c_detector_start(tm, py):
+    """r2 the detector starts from the promoted checkpoint."""
+    bad = []
+    with Fixture(tm) as fx:
+        path, why, kind = tm.start_weights('dogdet')
+        if path != fx.promo_pt or kind != 'promoted':
+            bad.append('the detector starts from %r (%s), not the promoted '
+                       'checkpoint -- a fine-tune recipe on COCO weights'
+                       % (path, kind))
+        if py:
+            out = fx.probe(py, 'print(json.dumps(t.show_defaults("dogdet")))')
+            doc = _last_json(out) or {}
+            if doc.get('weights') != fx.promo_pt:
+                bad.append('--show-defaults reports %r as the start, so the '
+                           "page's tooltip names a checkpoint the run will "
+                           'not use (%s)' % (doc.get('weights'),
+                                             (out.stderr or '')[-200:]))
+        # the promoted .pt is not on this machine: the old start, said so
+        fx.write_registry(det={'run': 'promo_run',
+                               'weights': os.path.join(fx.root, 'gone.pt')})
+        path, why, kind = tm.start_weights('dogdet')
+        if path != 'yolo26x.pt' or 'not on this machine' not in why:
+            bad.append('a missing promoted checkpoint gave %r (%r)'
+                       % (path, why))
+        # the registry's ENGINE is not a checkpoint to train from
+        fx.write_registry(det={'run': 'promo_run',
+                               'weights': fx.promo_pt[:-3] + '.engine'})
+        if tm.start_weights('dogdet')[2] == 'promoted':
+            bad.append('a non-.pt promoted file was taken as the start')
+        bad += _relative_promoted_start(tm, fx)
+        fx.write_registry()
+        bad += _launch_start(tm, py, fx)
+    return bad
+
+
+def _relative_promoted_start(tm, fx):
+    """The REAL registry entry is relative -- data/engines/<x>.pt, against
+    the repo -- and the training root holding a file of the same name must
+    not be what is used: resolved there, the real entry is "not on this
+    machine" and the detector fine-tunes from COCO."""
+    bad = []
+    rel = os.path.join('data', 'engines', 'fx_dogdet.pt')
+    want = os.path.join(fx.tmp, rel)
+    for base, body in ((fx.tmp, b'the promoted detector, by the repo'),
+                       (fx.root, b'a same-named file under the root')):
+        os.makedirs(os.path.dirname(os.path.join(base, rel)), exist_ok=True)
+        with open(os.path.join(base, rel), 'wb') as fh:
+            fh.write(body)
+    saved = tm.REPO
+    tm.REPO = fx.tmp                      # read at call time
+    try:
+        fx.write_registry(det={'run': 'promo_run', 'weights': rel})
+        path, _why, kind = tm.start_weights('dogdet')
+        if path != want or kind != 'promoted':
+            bad.append('the relative best.weights %s resolved to %r (%s), '
+                       'not the repo\'s %s' % (rel, path, kind, want))
+    finally:
+        tm.REPO = saved
+    return bad
+
+
+def _launch_start(tm, py, fx):
+    """What launch() hands YOLO(), not only what the form says: a dry run of
+    a detector run with no weights picked plans the promoted checkpoint."""
+    if not py:
+        return []
+    ds = os.path.join(fx.root, 'dogdet_fx')
+    os.makedirs(os.path.join(ds, 'bundle'))
+    with open(os.path.join(ds, 'dataset.yaml'), 'w') as fh:
+        fh.write('path: .\ntrain: images/train\nval: images/val\n'
+                 'names: {0: dog}\n')
+    with open(os.path.join(ds, 'bundle', 'manifest.json'), 'w') as fh:
+        json.dump({'family': 'dogdet', 'counts': {'total': 0}}, fh)
+    out = fx.probe(py, 'import contextlib, io\n'
+                       'with contextlib.redirect_stdout(io.StringIO()):\n'
+                       '    got = t.launch("dogdet", "dogdet_fx", name="drun",'
+                       ' dry_run=True)\n'
+                       'print(json.dumps({"weights": got.get("weights")}))\n')
+    got = (_last_json(out) or {}).get('weights')
+    if got != fx.promo_pt:
+        return ['a detector dry run plans weights %r, not the promoted '
+                'checkpoint %s -- the form and the run disagree (%s)'
+                % (got, fx.promo_pt, (out.stderr or '')[-200:])]
+    return []
+
+
+def c_gate_start(tm, py):
+    """r3 the dog-bin gate keeps its base network."""
+    bad = []
+    with Fixture(tm):
+        path, _why, kind = tm.start_weights('dogbin')
+        if path != 'yolo26x-cls.pt' or kind == 'promoted':
+            bad.append('the gate starts from %r (%s): 500 epochs at lr0 0.01 '
+                       'on top of the promoted gate is not its recipe'
+                       % (path, kind))
+    return bad
+
+
+def c_pretrained(tm, py):
+    """r4 pretrained=<path> refused."""
+    bad = []
+    # ultralytics' shape, without ultralytics: pretrained is NOT a bool key
+    tables = {'defaults': {'pretrained': True, 'epochs': 100, 'imgsz': 640},
+              'bool': set(), 'int': {'epochs', 'imgsz'}, 'float': set(),
+              'fraction': set()}
+    with Fixture(tm):
+        for ok, want in (('true', True), ('False', False), (True, True)):
+            try:
+                if tm._coerce('pretrained', ok, tables) is not want:
+                    bad.append('pretrained=%r is not %r' % (ok, want))
+            except ValueError as e:
+                bad.append('pretrained=%r refused: %s' % (ok, e))
+        _p, _w, _s, got = tm.resolve(
+            'dogbin', {'pretrained': '/runs/x/weights/best.pt'}, tables)
+        if not got:
+            bad.append('pretrained=<a path> was accepted, and it trains from '
+                       'RANDOM INIT (coerced to False)')
+        elif 'weights' not in got[0]:
+            bad.append('the refusal does not point at the weights selector: '
+                       '%s' % (got[0],))
+    return bad
+
+
+def c_vit_form(tm, py):
+    """r5 the leash form is the promoted ViT model's recipe."""
+    bad = []
+    with Fixture(tm) as fx:
+        if tm.trainer_of('leash') != 'vit':
+            bad.append('a promoted ViT leash model leaves the trainer at %r'
+                       % (tm.trainer_of('leash'),))
+        doc = tm.show_defaults('leash')
+        if doc.get('trainer') != 'vit':
+            bad.append('the leash form is not the ViT one: %r'
+                       % (doc.get('trainer'),))
+        if not str(doc.get('inherited_from')).startswith(fx.vit):
+            bad.append('the recipe came from %r, not the promoted model'
+                       % (doc.get('inherited_from'),))
+        want = {k: FX_RECIPE[k] for k, _t, _w in tm.VIT_FIELDS
+                if k in FX_RECIPE}
+        want['stop_at'] = 3
+        shown = {f.get('key'): f for f in doc.get('fields', ())}
+        if set(shown) != set(want):
+            bad.append('the form offers %r, the recipe is %r'
+                       % (sorted(shown), sorted(want)))
+        for k, v in want.items():
+            if k in shown and shown[k].get('value') != v:
+                bad.append('%s is %r on the form, %r in the promoted '
+                           "model's recipe" % (k, shown[k].get('value'), v))
+        for f in shown.values():
+            for need in ('key', 'value', 'default', 'from', 'type', 'why'):
+                if need not in f:
+                    bad.append('the %s field has no %r' % (f.get('key'),
+                                                           need))
+            if f.get('type') not in ('bool', 'int', 'float', 'fraction',
+                                     'text'):
+                bad.append('%s has no type the page draws: %r'
+                           % (f.get('key'), f.get('type')))
+        if 'inherited_why' not in doc or 'weights' not in doc:
+            bad.append('the ViT form lacks inherited_why / weights')
+        # a promoted model the YOLO trainer made keeps the YOLO form
+        fx.write_registry(leash={'run': 'x', 'weights': 'a/weights/best.pt'})
+        if tm.trainer_of('leash') != 'yolo':
+            bad.append('a YOLO-promoted leash model is trained by %r'
+                       % (tm.trainer_of('leash'),))
+    return bad
+
+
+def c_vit_refusals(tm, py):
+    """r6 what the ViT recipe cannot train is refused by name."""
+    bad = []
+    with Fixture(tm):
+        for over, why in (({'framing': 'orig'}, 'a framing the dataset has '
+                           'no crops for'),
+                          ({'stop_at': 10}, 'stop_at past the schedule'),
+                          ({'imgsz': 640}, 'a YOLO key'),
+                          ({'epochs': 'lots'}, 'a number that is not one'),
+                          ({'head_dropout': 1.5}, 'a fraction above 1')):
+            _p, _w, _s, got = tm.resolve_vit(over)
+            if not got:
+                bad.append('%r was accepted (%s)' % (over, why))
+        p, w, _s, got = tm.resolve_vit({'batch': '4', 'lr_head': '0.01'})
+        if got or p.get('batch') != 4 or w.get('batch') != 'you':
+            bad.append('a valid edit came back %r %r %r' % (got, p, w))
+    return bad
+
+
+def c_vit_launch(tm, py):
+    """r7 the ViT run is vit_python train_leash_vit.py, streamed, rc kept."""
+    bad = []
+    with Fixture(tm) as fx:
+        with _quiet():
+            got = tm.launch('leash', 'leash_fx', overrides={'batch': 4},
+                            name='vrun', by='guard', dry_run=True)
+        argv = got.get('argv') or []
+        if argv[:2] != [fx.fakepy, fx.trainer]:
+            bad.append('the ViT run is launched as %r, not vit_python '
+                       'train_leash_vit.py' % (argv[:2],))
+        want_out = os.path.join(fx.root, 'runs', 'vit', 'leash-models',
+                                'vrun')
+        flags = dict(zip(argv[2::2], argv[3::2]))
+        if flags.get('--out') != want_out:
+            bad.append('the run is written to %r, not under runs/vit/'
+                       % (flags.get('--out'),))
+        if flags.get('--dataset') != os.path.join(fx.root, 'leash_fx'):
+            bad.append('the trainer is pointed at %r' % (flags.get(
+                '--dataset'),))
+        try:
+            sent = json.loads(flags.get('--params-json') or '')
+        except ValueError:
+            sent = {}
+        if sent.get('batch') != 4 or sent.get('lr_head') != 0.002:
+            bad.append('the trainer is handed %r, not the recipe with the '
+                       'edit on top' % (sent,))
+        if flags.get('--by') != 'guard':
+            bad.append('the trainer is not told who started it')
+        # the real thing, end to end, with a stand-in interpreter
+        out = fx.probe(sys.executable,
+                       'rc = t.main(["--family", "leash", "--dataset", '
+                       '"leash_fx", "--name", "vlive", "--by", "guard"])\n'
+                       'sys.exit(rc)\n', LD_LIBRARY_PATH='/fixture/lib')
+        said = out.stdout or ''
+        if out.returncode != 3:
+            bad.append('the trainer exited 3 and the launcher exited %d -- '
+                       'a failed run reads as a finished one (%s)'
+                       % (out.returncode, (out.stderr or '')[-200:]))
+        if 'PROGRESS 1 2 fixture epoch' not in said:
+            bad.append("the trainer's PROGRESS lines never reached the "
+                       "launcher's output, so the page draws no bar")
+        if 'ARGV %s --dataset' % (fx.trainer,) not in said:
+            bad.append('the stand-in interpreter was not run with the '
+                       'trainer: %r' % (said[-300:],))
+        if 'LD=unset' not in said:
+            bad.append('LD_LIBRARY_PATH reached vit_python')
+        # a vit_python that is not there: refused by name, nothing run.
+        # ($VIT_PYTHON wins over the config, so this is the env's own way of
+        # having none: unset, the real config's interpreter would answer.)
+        env_py = os.environ['VIT_PYTHON']
+        os.environ['VIT_PYTHON'] = os.path.join(fx.tmp, 'no_such_python')
+        try:
+            try:
+                with _quiet():
+                    tm.launch('leash', 'leash_fx', dry_run=True)
+                bad.append('a ViT run was planned with no vit_python')
+            except SystemExit as e:
+                if 'vit_python' not in str(e):
+                    bad.append('no vit_python refused as %s' % (e,))
+        finally:
+            os.environ['VIT_PYTHON'] = env_py
+        # the launcher's OWN refusals, before a job's child would: a
+        # dataset with no pad050 crops, and a run directory already there
+        for name, args, want in (
+                ('no pad050', ('leash', 'leash_nopad'), 'rebuild the dataset'),
+                ('an existing run', ('leash', 'leash_fx'), 'already exists')):
+            if name == 'an existing run':
+                os.makedirs(os.path.join(fx.root, 'runs', 'vit',
+                                         'leash-models', 'vthere'))
+            try:
+                with _quiet():
+                    tm.launch(*args, name='vthere', dry_run=True)
+                bad.append('a ViT launch onto %s was planned' % (name,))
+            except SystemExit as e:
+                if want not in str(e):
+                    bad.append('a ViT launch onto %s refused as %s'
+                               % (name, e))
+        # vit_python from the dashboard config, as the live page has it: no
+        # $VIT_PYTHON in that process at all
+        cfg = tm.bd._cfg
+        os.environ.pop('VIT_PYTHON', None)
+        tm.bd._cfg = lambda key: fx.fakepy if key == 'vit_python' \
+            else cfg(key)
+        try:
+            got = tm.vit_argv('/d', '/o', {})[0]
+            if got != fx.fakepy:
+                bad.append('vit_python from the config gave %r' % (got,))
+        except SystemExit as e:
+            bad.append('vit_python in the config is not read: %s' % (e,))
+        finally:
+            tm.bd._cfg = cfg
+            os.environ['VIT_PYTHON'] = env_py
+    return bad
+
+
+def c_trainer_yolo(tm, py):
+    """r11 a YOLO leash run stays possible from the CLI (--trainer yolo):
+    its recipe from the YOLO project -- never a ViT run's args.yaml -- and
+    no pad050 asked of its dataset."""
+    bad = []
+    with Fixture(tm) as fx:
+        vrun = os.path.join(fx.root, 'runs', 'vit', 'leash-models', 'vrun')
+        os.makedirs(vrun)
+        with open(os.path.join(vrun, 'args.yaml'), 'w') as fh:
+            fh.write('framing: "pad050"\nepochs: 12\nstop_at: 4\n'
+                     'trainer: "vit"\n')
+        with open(os.path.join(vrun, 'results.csv'), 'w') as fh:
+            fh.write('epoch,train_loss,lr\n1,0.3,0.001\n')
+        Fixture._run(os.path.join(fx.root, 'runs', 'classify',
+                                  'leash-models'), 'yolo_leash',
+                     'epochs: 77\nimgsz: 640\nmodel: yolo26x-cls.pt\n',
+                     'metrics/accuracy_top1', '0.8')
+        _got, src, _label = tm.last_args('leash')
+        if 'yolo_leash' not in str(src):
+            bad.append('a YOLO leash recipe came from %r, not the YOLO '
+                       'project\'s best run' % (src,))
+        if not py:
+            return bad
+        out = fx.probe(py, 't.main(["--family", "leash", "--trainer", '
+                           '"yolo", "--show-defaults"])\n')
+        doc = json.loads(out.stdout or '{}') if out.returncode == 0 else {}
+        if doc.get('trainer') != 'yolo' or \
+                'yolo_leash' not in str(doc.get('inherited_from')):
+            bad.append('--trainer yolo --show-defaults drew %r from %r (%s)'
+                       % (doc.get('trainer'), doc.get('inherited_from'),
+                          (out.stderr or '')[-200:]))
+        out = fx.probe(py, 'sys.exit(t.main(["--family", "leash", '
+                           '"--trainer", "yolo", "--dataset", "leash_nopad",'
+                           ' "--name", "yrun", "--dry-run"]))\n')
+        if out.returncode != 0 or 'nothing was started' not in out.stdout:
+            bad.append('a YOLO leash dry run on a dataset with no pad050 '
+                       'was refused: rc %d %s'
+                       % (out.returncode, (out.stderr or '')[-200:]))
+    return bad
+
+
+def c_registry_broken(tm, py):
+    """r12 a best_models.json that will not parse stops everything; a
+    missing one is "nothing promoted"."""
+    bad = []
+    with Fixture(tm) as fx:
+        with open(fx.registry, 'w') as fh:
+            fh.write('{"projects": {"leash-models": {"best": {"trainer": ')
+        for what, fn in (('the leash trainer',
+                          lambda: tm.trainer_of('leash')),
+                         ('the detector start',
+                          lambda: tm.start_weights('dogdet')),
+                         ('the leash form', lambda: tm.show_defaults('leash'))):
+            try:
+                got = fn()
+                bad.append('a truncated best_models.json gave %s as %r'
+                           % (what, got if not isinstance(got, dict)
+                              else got.get('trainer')))
+            except SystemExit as e:
+                if 'best_models.json' not in str(e):
+                    bad.append('%s refused without naming the file: %s'
+                               % (what, e))
+        os.remove(fx.registry)
+        try:
+            if tm.trainer_of('leash') != 'yolo' or \
+                    tm.start_weights('dogdet')[2] == 'promoted':
+                bad.append('no best_models.json at all still promoted '
+                           'something')
+        except SystemExit as e:
+            bad.append('a missing best_models.json is refused: %s' % (e,))
+    return bad
+
+
+def c_vit_resume(tm, py):
+    """r8 a ViT run is never resumable."""
+    bad = []
+    with Fixture(tm) as fx:
+        vrun = os.path.join(fx.root, 'runs', 'vit', 'leash-models', 'vrun')
+        # dressed as a resumable YOLO run, which is exactly the trap
+        os.makedirs(os.path.join(vrun, 'weights'))
+        open(os.path.join(vrun, 'weights', 'last.pt'), 'w').close()
+        with open(os.path.join(vrun, 'args.yaml'), 'w') as fh:
+            fh.write('epochs: 12\n')
+        with open(os.path.join(vrun, 'results.csv'), 'w') as fh:
+            fh.write('epoch,train_loss\n1,0.3\n')
+        if tm.resumable('leash', 'vrun'):
+            bad.append('a ViT run is offered as resumable')
+        if 'cannot be resumed' not in (tm.resume_refusal('leash', 'vrun')
+                                       or ''):
+            bad.append('no reason is given for not resuming a ViT run: %r'
+                       % (tm.resume_refusal('leash', 'vrun'),))
+        try:
+            tm.resume('leash', 'vrun')
+            bad.append('a ViT run was resumed')
+        except SystemExit as e:
+            if 'ViT runs cannot be resumed' not in str(e):
+                bad.append('a ViT resume refused for the wrong reason: %s'
+                           % (e,))
+        # a stopped YOLO leash run is still its own thing, and resumable
+        yrun = os.path.join(fx.root, 'runs', 'classify', 'leash-models',
+                            'yrun')
+        os.makedirs(os.path.join(yrun, 'weights'))
+        open(os.path.join(yrun, 'weights', 'last.pt'), 'w').close()
+        with open(os.path.join(yrun, 'args.yaml'), 'w') as fh:
+            fh.write('epochs: 100\n')
+        if not tm.resumable('leash', 'yrun'):
+            bad.append('a stopped YOLO leash run is no longer resumable '
+                       'once the page trains the ViT')
+        if tm.run_dir('leash', 'vrun') != vrun or \
+                tm.run_dir('leash', 'yrun') != yrun:
+            bad.append('run_dir does not find both kinds of leash run')
+    return bad
+
+
+def c_vit_weights(tm, py):
+    """r9 --weights refused for the ViT trainer."""
+    bad = []
+    with Fixture(tm):
+        try:
+            with _quiet():
+                tm.launch('leash', 'leash_fx', weights='yolo26x-cls.pt',
+                          dry_run=True)
+            bad.append('the ViT trainer took --weights it cannot use')
+        except SystemExit as e:
+            if 'not taken by the ViT trainer' not in str(e):
+                bad.append('--weights refused for the wrong reason: %s'
+                           % (e,))
+    return bad
+
+
+def c_vit_dataset(tm, py):
+    """r10 no pad050/ crops, no ViT run."""
+    bad = []
+    with Fixture(tm):
+        try:
+            tm.find_dataset('leash', 'leash_nopad')
+            bad.append('a leash dataset with no pad050 crops was accepted '
+                       'for the ViT trainer')
+        except SystemExit as e:
+            if 'rebuild the dataset: it has no pad050 crops' not in str(e):
+                bad.append('a dataset with no pad050 crops was refused for '
+                           'the wrong reason: %s' % (e,))
+        try:
+            tm.find_dataset('leash', 'leash_fx')
+            tm.find_dataset('leash', 'leash_nopad', trainer='yolo')
+        except SystemExit as e:
+            bad.append('a usable dataset was refused: %s' % (e,))
+    return bad
+
+
+RECIPE_CHECKS = [
+    ('r1 recipe pinned to the promoted run', c_recipe_pin),
+    ('r2 detector starts from the promoted checkpoint', c_detector_start),
+    ('r3 dog-bin keeps yolo26x-cls.pt', c_gate_start),
+    ('r4 pretrained=<path> refused', c_pretrained),
+    ('r5 leash form = the promoted ViT recipe', c_vit_form),
+    ('r6 the ViT recipe refuses what it cannot train', c_vit_refusals),
+    ('r7 ViT launch: vit_python + train_leash_vit.py, streamed, rc kept',
+     c_vit_launch),
+    ('r8 ViT runs are never resumed', c_vit_resume),
+    ('r9 --weights refused for the ViT trainer', c_vit_weights),
+    ('r10 no pad050 crops, no ViT run', c_vit_dataset),
+    ('r11 a YOLO leash run from the CLI: --trainer yolo', c_trainer_yolo),
+    ('r12 a broken best_models.json refused, a missing one is none',
+     c_registry_broken),
+]
+
+
+class AnchorGone(Exception):
+    pass
+
+
+def _mutant_module(old, new, tmps):
+    """A copy of train_model.py with one guard broken, loaded as a module.
+    Mirrors tools/detect/ in a temp dir so its REPO is never the repo."""
+    with open(os.path.join(DETECT, 'train_model.py')) as fh:
+        src = fh.read()
+    if src.count(old) != 1:
+        raise AnchorGone('%r found %d times' % (old[:60], src.count(old)))
+    base = tempfile.mkdtemp(prefix='adv_tm_mut_')
+    tmps.append(base)
+    d = os.path.join(base, 'tools', 'detect')
+    os.makedirs(d)
+    path = os.path.join(d, 'train_model.py')
+    with open(path, 'w') as fh:
+        fh.write(src.replace(old, new))
+    import importlib.util
+    before = list(sys.path)
+    spec = importlib.util.spec_from_file_location('train_model_mutant', path)
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.path[:] = before          # it put its own dir first
+    return mod
+
+
+RECIPE_MUTANTS = [
+    ('the best score competing with the promoted run again',
+     "    if promoted:\n        out = _read_args(promoted)\n        if out:\n"
+     "            return out, promoted, 'the promoted run'\n", '',
+     c_recipe_pin),
+    ('the promoted run looked up by its weights only',
+     "        tries.append(os.path.join(runs_root(family, 'yolo'), run))",
+     '        pass', c_recipe_pin),
+    ('the detector starting from yolo26x.pt again',
+     "    if spec.get('start') == 'promoted':", '    if False:',
+     c_detector_start),
+    ("show_defaults reporting the family's base name as the start",
+     "    model, model_from, kind = start_weights(family)\n"
+     "    out = {'family': family, 'trainer': 'yolo',",
+     "    model, model_from, kind = (_inherited_weights(family) or "
+     "PROJECTS[family]['weights']), '', ''\n"
+     "    out = {'family': family, 'trainer': 'yolo',",
+     c_detector_start),
+    ('the gate starting from the promoted gate',
+     "    'dogbin': {'task': 'classify', 'project': 'dog-bin',\n"
+     "               'weights': 'yolo26x-cls.pt'},",
+     "    'dogbin': {'task': 'classify', 'project': 'dog-bin',\n"
+     "               'weights': 'yolo26x-cls.pt', 'start': 'promoted'},",
+     c_gate_start),
+    ('pretrained coerced by its default type again',
+     "    if key == 'pretrained':", '    if False:', c_pretrained),
+    ('the ViT recipe read from args, not recipe',
+     "    raw.update(summary.get('recipe') or {})\n", '', c_vit_form),
+    ('show_defaults not dispatching to the ViT form',
+     "    if _trainer(family, trainer) == 'vit':\n"
+     "        return show_defaults_vit()",
+     "    if False:\n        return show_defaults_vit()", c_vit_form),
+    ('any framing accepted',
+     "        if key == 'framing' and text != VIT_FRAMING:",
+     '        if False:', c_vit_refusals),
+    ('stop_at past the schedule accepted',
+     "    if not bad and params['stop_at'] > params['epochs']:",
+     '    if False:', c_vit_refusals),
+    ('the ViT trainer run under this interpreter',
+     '    return [vit_python(), VIT_TRAINER,',
+     '    return [sys.executable, VIT_TRAINER,', c_vit_launch),
+    ("the child's exit status dropped",
+     "    return int((got or {}).get('rc') or 0)", '    return 0',
+     c_vit_launch),
+    ("the child's output captured instead of streamed",
+     '    rc = subprocess.call(argv, env=env)',
+     '    rc = subprocess.run(argv, env=env, capture_output=True).returncode',
+     c_vit_launch),
+    ('LD_LIBRARY_PATH passed to vit_python',
+     "    env.pop('LD_LIBRARY_PATH', None)\n", '', c_vit_launch),
+    ('resumable looking in the page trainer\'s root, as before',
+     "    if is_vit_run(family, name):\n        return None\n"
+     "    run = os.path.join(runs_root(family, 'yolo'), str(name))",
+     '    run = os.path.join(runs_root(family), str(name))', c_vit_resume),
+    ('resume() not asking resume_refusal',
+     '    why = resume_refusal(family, name)\n    if why:\n'
+     '        raise SystemExit(why)\n    last = resumable(family, name)',
+     '    last = resumable(family, name)', c_vit_resume),
+    ('--weights handed to the ViT trainer',
+     "    if weights:\n        raise SystemExit('--weights is not taken",
+     "    if False:\n        raise SystemExit('--weights is not taken",
+     c_vit_weights),
+    ('the pad050 requirement dropped',
+     '            not os.path.isdir(os.path.join(path, VIT_FRAMING)):',
+     '            False:', c_vit_dataset),
+    # the reviews' mutants, each a route the checks above did not reach
+    ('A9 a relative best.weights resolved against the training root',
+     '            path = rel if os.path.isabs(rel) else os.path.join(REPO, rel)',
+     '            path = rel if os.path.isabs(rel) else '
+     'os.path.join(bd.training_root(), rel)', c_detector_start),
+    ('A1 launch() starting from the old inherited/base weights',
+     '        model, model_from, _src = start_weights(family)',
+     "        model, model_from = (_inherited_weights(family) or "
+     "spec['weights']), 'the old start'", c_detector_start),
+    ('A4 launch_vit not asking for pad050',
+     "    ds = find_dataset('leash', dataset, trainer='vit')",
+     "    ds = find_dataset('leash', dataset, trainer='yolo')", c_vit_launch),
+    ('A5 launch_vit onto an existing run directory',
+     "    if os.path.exists(out):\n        raise SystemExit('%s already "
+     "exists' % (out,))\n    argv = vit_argv",
+     "    if False:\n        raise SystemExit('%s already exists' % (out,))"
+     "\n    argv = vit_argv", c_vit_launch),
+    ('A6 vit_python read from $VIT_PYTHON only',
+     "    got = bd._cfg('vit_python')",
+     "    got = os.environ.get('VIT_PYTHON')", c_vit_launch),
+    ('A2 main() dropping --trainer on the way to launch',
+     '                 name=a.name, by=a.by, dry_run=a.dry_run, '
+     'trainer=trainer)',
+     '                 name=a.name, by=a.by, dry_run=a.dry_run)',
+     c_trainer_yolo),
+    ('A3 --show-defaults ignoring --trainer',
+     '        print(json.dumps(show_defaults(a.family, trainer), indent=1,',
+     '        print(json.dumps(show_defaults(a.family), indent=1,',
+     c_trainer_yolo),
+    ('A7 a YOLO leash launch demanding pad050',
+     "    ds = find_dataset(family, dataset, trainer='yolo')",
+     '    ds = find_dataset(family, dataset)', c_trainer_yolo),
+    ('A8 the recipe fallback walking the page trainer\'s root',
+     "    root = runs_root(family, 'yolo')\n    task = PROJECTS[family]"
+     "['task']",
+     "    root = runs_root(family)\n    task = PROJECTS[family]['task']",
+     c_trainer_yolo),
+    ('a broken best_models.json read as nothing promoted again',
+     "    except (OSError, ValueError) as e:\n        raise SystemExit("
+     "'data/best_models.json cannot be read",
+     "    except (OSError, ValueError) as e:\n        return {}\n"
+     "        raise SystemExit('data/best_models.json cannot be read",
+     c_registry_broken),
+]
+
+
+def recipe_checks(bad, tm, py):
+    """Each RECIPE_CHECK on the real module, then each guard broken."""
+    for name, fn in RECIPE_CHECKS:
+        try:
+            got = fn(tm, py)
+        except BaseException as e:        # noqa: BLE001 - SystemExit too
+            got = ['threw %s: %s' % (type(e).__name__, e)]
+        for line in got:
+            bad.append('%s: %s' % (name, line))
+    tmps = []
+    try:
+        for name, old, new, fn in RECIPE_MUTANTS:
+            try:
+                mod = _mutant_module(old, new, tmps)
+            except AnchorGone as e:
+                bad.append('mutant %r: its source text is gone (%s) -- '
+                           'update the mutant' % (name, e))
+                continue
+            try:
+                got = fn(mod, py)
+            except BaseException as e:    # noqa: BLE001
+                got = ['threw %s' % (type(e).__name__,)]
+            if not got:
+                bad.append('mutant %r: the check still passes -- it proves '
+                           'nothing' % (name,))
+    finally:
+        for d in tmps:
+            shutil.rmtree(d, ignore_errors=True)
+    return len(RECIPE_CHECKS), len(RECIPE_MUTANTS)
+
+
 def main():
     bad = []
     try:
@@ -968,6 +1815,11 @@ def main():
         except Exception as e:            # noqa: BLE001
             bad.append('%s threw %s: %s' % (fn.__name__, type(e).__name__, e))
     py = training_python()
+    try:
+        counts = recipe_checks(bad, tm, py)
+    except Exception as e:                # noqa: BLE001
+        counts = (0, 0)
+        bad.append('the recipe checks threw %s: %s' % (type(e).__name__, e))
     if not py:
         bad.append('no interpreter with ultralytics is configured, so the '
                    'parameter checks did not run at all — set dogbin_python '
@@ -995,10 +1847,13 @@ def main():
         for b in bad:
             print('FAIL ' + b)
         return 1
-    print('a run starts from the best-scoring run in its project, every '
-          'parameter is checked against ultralytics itself before anything is '
+    print('a run starts from the promoted run in its project (the '
+          'best-scoring one when none is promoted), the detector from the '
+          'promoted checkpoint and the leash classifier from the promoted ViT '
+          "model's own recipe, every parameter is checked before anything is "
           'launched, a classifier states its own image size, and the run '
-          'records what it trained on and what with — even when it falls over')
+          'records what it trained on and what with — even when it falls over '
+          '(%d recipe checks, %d mutants caught)' % counts)
     return 0
 
 

@@ -13677,6 +13677,12 @@ def _train_resume(j, data, who):
             import train_model as tm
         except Exception as e:            # noqa: BLE001 - a page, not a tool
             return {'error': 'the trainer would not load: %s' % (e,)}
+    # A ViT run is refused for what it IS, before the generic refusal below,
+    # whose "no weights/last.pt" is true of it and explains nothing.
+    why = getattr(t, 'resume_refusal', None) if t is not None else None
+    why = why(family, name) if why else None
+    if why:
+        return {'error': why}
     # Refuse here rather than letting a doomed job be recorded: a run with no
     # weights/last.pt beside its args.yaml has nothing to continue from.
     if not tm.resumable(family, name):
@@ -13687,7 +13693,13 @@ def _train_resume(j, data, who):
     # remove the dataset out from under it -- and ultralytics answers a
     # missing dataset by quietly substituting its own.
     dataset = ''
-    data = tm.recorded_data(os.path.join(tm.runs_root(family), name))
+    # run_dir, not runs_root: the leash family's runs_root() is the ViT
+    # trainer's while that is its promoted trainer, and a YOLO leash run
+    # looked for there read as no dataset at all -- an unlocked one
+    run_dir = getattr(tm, 'run_dir', None)
+    run_dir = (run_dir(family, name) if run_dir else None) or \
+        os.path.join(tm.runs_root(family), name)
+    data = tm.recorded_data(run_dir)
     if data:
         dataset = os.path.basename(os.path.dirname(data)) \
             if data.endswith('.yaml') else os.path.basename(data)
@@ -13759,8 +13771,12 @@ def _train_start(j, data, who):
     # The size selector. A bare architecture name, matched here against the
     # one shape ultralytics weights have, because this string becomes a
     # command-line argument: yolo26x.pt, yolo11s-cls.pt and nothing else.
-    # Anything richer -- a path, a run's best.pt -- is typed into the
-    # parameter box and validated by the launcher like every other override.
+    # A PATH CANNOT BE CHOSEN FROM THIS PAGE, and the parameter box is not a
+    # way round that: the launcher refuses model= and weights= there, and
+    # refuses a pretrained= that is not true/false. Sending no name at all is
+    # the default start, which train_model decides -- the promoted detector
+    # checkpoint for the detector, the base architecture for a classifier --
+    # and a path beyond that is for the command line's --weights.
     # Checked with the other input checks, so a bad name is refused as a bad
     # name rather than hiding behind whichever check happens to run first.
     size = str(data.get('weights') or '')
@@ -13778,7 +13794,29 @@ def _train_start(j, data, who):
             import train_model as tm
         except Exception as e:            # noqa: BLE001 - a page, not a tool
             return {'error': 'the trainer would not load: %s' % (e,)}
+    # WHICH TRAINER THE FORM WAS DRAWN FOR. The leash form is the ViT one now,
+    # and a tab drawn before that sends the YOLO form's edits -- epochs=200
+    # is a valid ViT key too, and quietly became a 200-epoch schedule stopped
+    # at 4. The page sends the trainer its form came from; a form that says
+    # none (older than this check) is only trusted for a YOLO family. Then
+    # what the ViT launcher would refuse a second later is refused here,
+    # before a job is recorded: a size pill, and a vit_python that is not
+    # there.
     try:
+        trainer = tm.trainer_of(family) if hasattr(tm, 'trainer_of') \
+            else 'yolo'
+        sent = str(data.get('trainer') or '')
+        if sent != trainer and (sent or trainer != 'yolo'):
+            return {'error': 'this form is out of date (it was drawn for the '
+                             '%s trainer, and %s trains with the %s one) -- '
+                             'reload the page' % (sent or 'yolo', family,
+                                                  trainer)}
+        if trainer == 'vit':
+            if size:
+                return {'error': '--weights is not taken by the ViT trainer: '
+                                 'it always starts from the DINOv3 base '
+                                 'model -- reload the page'}
+            tm.vit_python()
         tm.find_dataset(family, dataset)
     except SystemExit as e:
         return {'error': str(e)}

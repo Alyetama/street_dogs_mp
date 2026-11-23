@@ -29,6 +29,17 @@ about splitting, de-duplication and leakage stays where it was made.
     leash    crop_sources           the same for the leash model: drawn
              + rebuild_crop_dataset leashed/unleashed boxes, the leash audit
                                     and the review page's leash calls
+             + --add-framing pad050 every kept train/val row cut again in the
+                                    promoted ViT leash model's framing (the
+                                    box grown by half its long side), into
+                                    <dataset>/pad050/ -- what its trainer,
+                                    train_leash_vit.py, reads
+
+    python tools/detect/build_dataset.py --family leash --add-framing pad050
+        --dataset leash_20261115_bbf19d      (one command, wrapped here)
+
+cuts that framing into a leash dataset built before it was part of the
+build, writing nothing outside <dataset>/pad050/.
 
 THE CROP MODELS ARE NOT BUILT FROM A BASE ANY MORE. They used to be a copy of
 dogbin_v5 / leash_v2 plus extra crops staged by filename, and the filenames
@@ -1455,6 +1466,590 @@ def family_reserves(family, extra=None, no_reserve=False, test_set=None):
     return paths
 
 
+# ── the size reference ──────────────────────────────────────────────────────
+
+def live_detect_root():
+    """(store, '') for the LIVE store data/detect_root.txt names, or
+    (None, why not).
+
+    The store production judges -- the one a crop model will be run over --
+    which is NOT the store the ledgers are joined on: that stays the pinned
+    gen-1 store (crop_sources.default_detect_root), because every det_idx and
+    confidence a reviewer left was recorded against it. Read straight from
+    the file, not through store.get_detect_root: $DETECT_ROOT exists so a
+    candidate detector can sweep into a side store, and a build is not one.
+    """
+    path = D('detect_root.txt')
+    try:
+        with open(path) as fh:
+            root = fh.read().strip()
+    except OSError as e:
+        return None, 'data/detect_root.txt cannot be read (%s)' % (
+            e.strerror or e,)
+    if not root or not os.path.isabs(root):
+        return None, 'data/detect_root.txt holds no absolute path'
+    if not os.path.isdir(root):
+        return None, 'the live store %s is not there' % (root,)
+    return os.path.normpath(root), ''
+
+
+def size_ref_choice(size_ref_root, detect_root):
+    """(store, why) the size report measures a crop build against.
+
+    THE YARDSTICK IS THE STORE THE MODEL WILL JUDGE. An explicit
+    --size-ref-root wins, then the size_ref_root config key ($SIZE_REF_ROOT);
+    otherwise the LIVE store data/detect_root.txt names -- the recipe builds
+    of the promoted models were all given data/detect_dogdet20261104, the
+    live gen-2 store, by hand, and a default that fell back to the ledgers'
+    gen-1 store measured every build against the detector production no
+    longer runs. Only when there is no live store does it fall back to
+    `detect_root`, and the reason is returned with it, for the manifest.
+    """
+    if size_ref_root:
+        return size_ref_root, 'the --size-ref-root argument'
+    got = _cfg('size_ref_root')
+    if got:
+        return got, 'the size_ref_root config key ($SIZE_REF_ROOT)'
+    live, why = live_detect_root()
+    if live:
+        return live, 'the live store (data/detect_root.txt)'
+    return detect_root, ('the ledgers\' own store, because %s' % (why,))
+
+
+# ── the ViT leash model's framing ───────────────────────────────────────────
+# The promoted leash model is a DINOv3 ViT (tools/detect/leash_vit.py), and it
+# was trained and tested on WIDER crops than production's gate framing: the
+# detector box grown by half its long side on every side (pad050), cut from
+# the full-resolution frame and saved as JPEG q95. Those crops were cut once,
+# by hand, for leash_20261115_bbf19d (training root, leash90/framings/
+# cut_framings.py); a leash build now cuts them itself, beside the production
+# crops, so the ViT trainer (train_leash_vit.py) has its pixels in every new
+# dataset:
+#
+#     <dataset>/pad050/<split>/<label>/<uid>     (the production crop's own
+#                                                 file name: uid ends in .jpg)
+#     <dataset>/pad050/manifest.json             counts, framing, q, skips,
+#                                                 the parity check, every file
+#                                                 with its sha256
+#
+# EVERY ROW OF crops.jsonl IN train OR val, and nothing else: the reserved
+# crops (acceptance and test sets) are not in crops.jsonl at all, and a row
+# that names a reserved image_id or sequence anyway stops the cut -- the
+# dataset itself has leaked, and widening its crops would only hide that.
+#
+# SAME DECODER AS PRODUCTION: gate_store.read_frame's bytes, decoded by PIL
+# exactly as gate_store's decoder workers decode them, and the rectangle is
+# leash_vit.rect_pad, the function gate_store.cut_vit frames a live box with.
+# So a pad050 crop here is the picture the model is handed when it judges the
+# same box in a store run.
+#
+# THE RE-CUT PARITY CHECK (cut_framings.py --verify, ported): before
+# anything is cut, a seeded sample of rows is re-cut in PRODUCTION framing
+# (gate_store.cut_crops) from the same frame and box and compared with the
+# production crop the build wrote. Equal size (audit_edited rows within 1 px:
+# the audit page rounds a redraw it cuts unrounded, crop_sources.
+# EDITED_TOL_PX), and the same pixels -- the same bytes after a q95 re-encode,
+# or failing that a mean difference smaller than any 1-px shift gives. A
+# frame or box that does not reproduce the production crop would put every
+# pad050 crop somewhere else, so a mismatch fails the step.
+VIT_FRAMING = 'pad050'
+FRAMING_PARITY_N = 30
+FRAMING_SEED = 20261116           # cut_framings.py's verify seed
+FRAMING_EDITED_TOL_PX = 1         # == crop_sources.EDITED_TOL_PX
+FRAMING_SPLITS = ('train', 'val')
+
+
+def _leash_vit():
+    """tools/detect/leash_vit, imported late: it is pure at import (torch is
+    imported inside load()), but it sets HF_HUB_OFFLINE in the environment,
+    and the dashboard imports this module."""
+    if DETECT not in sys.path:
+        sys.path.insert(0, DETECT)
+    import leash_vit
+    return leash_vit
+
+
+def framing_file(uid):
+    """The file name a row's framed crop gets: its production crop's own
+    (crops.jsonl uid already ends in .jpg), so <split>/<label>/<name> is the
+    same relative path in both framings."""
+    uid = str(uid)
+    return uid if uid.lower().endswith('.jpg') else uid + '.jpg'
+
+
+def resolve_dataset(name):
+    """A dataset named on the command line: a path as given, a bare name
+    under the training root."""
+    name = str(name or '')
+    if not name:
+        raise SystemExit('--add-framing needs --dataset (a name under the '
+                         'training root, or a path)')
+    if os.path.isabs(name) or os.sep in name:
+        return os.path.normpath(name)
+    return os.path.join(training_root(), name)
+
+
+def framing_reserves(out):
+    """(image_ids, sequences, note) a framed crop must never be cut for.
+
+    The dataset's own reserves.json (what the rebuilder held out, with the
+    sequences it resolved for them) AND the family's frozen files themselves
+    (family_reserves('leash'): the acceptance set and leash_test_v1, by
+    image_id and by sequence) -- so a reserves.json that is stale, or was
+    written against another test set, still cannot hand the ViT trainer a
+    frozen test image. A dataset with NO readable reserves.json is refused,
+    the rebuilder's own --verify-only rule, unless its rebuild_manifest.json
+    records --no-reserve; then nothing is held out, and `note` says so for
+    the manifest. Before this an absent file read as an empty list: every
+    row was cut, test set included, and nothing said so.
+    """
+    man = _read_json(os.path.join(out, 'rebuild_manifest.json'))
+    no_reserve = isinstance(man, dict) and man.get('no_reserve') is True
+    try:
+        with open(os.path.join(out, 'reserves.json')) as fh:
+            listed = json.load(fh)
+    except (OSError, ValueError) as e:
+        if no_reserve:
+            return set(), set(), ('none: rebuild_manifest.json records '
+                                  '--no-reserve')
+        raise SystemExit(
+            '%s has no readable reserves.json (%s), and its '
+            'rebuild_manifest.json does not record --no-reserve: which '
+            'acceptance / test crops it held out is not on record, so no '
+            'framed crop is cut from it -- rebuild it'
+            % (out, getattr(e, 'strerror', None) or e))
+    if not isinstance(listed, list):
+        raise SystemExit('%s/reserves.json is not a list of reserves' % (out,))
+    ids, seqs = set(), set()
+    for res in listed:
+        if isinstance(res, dict):
+            ids |= {str(x) for x in res.get('image_ids') or ()}
+            seqs |= {str(x) for x in res.get('sequences') or ()}
+    files = []
+    if not no_reserve:
+        for p in family_reserves('leash'):
+            doc = _read_json(p)
+            if not isinstance(doc, dict) or not doc.get('image_ids'):
+                raise SystemExit('%s names no image_ids: the frozen set it '
+                                 'holds cannot be checked against' % (p,))
+            ids |= {str(x) for x in doc.get('image_ids') or ()}
+            seqs |= {str(x) for x in doc.get('sequences') or ()}
+            files.append(os.path.basename(p))
+    note = ('reserves.json (%d reserve file(s))%s'
+            % (len(listed), ' + ' + ', '.join(files) if files else '')
+            if not no_reserve else
+            'reserves.json only: rebuild_manifest.json records --no-reserve')
+    return ids, seqs, note
+
+
+def framing_rows(out, classes):
+    """(rows to cut, {reason: n} of rows left alone) from <out>/crops.jsonl.
+
+    Only train and val rows with a label of this family. A row naming a
+    reserved image_id or sequence (framing_reserves: the dataset's
+    reserves.json and the family's frozen files) is a refusal, not a skip.
+    """
+    path = os.path.join(out, 'crops.jsonl')
+    if not os.path.isfile(path):
+        raise SystemExit('%s has no crops.jsonl: it is not a crop build made '
+                         'here, and the framed crops are cut from its rows'
+                         % (out,))
+    rows = _read_jsonl(path)
+    reserved_ids, reserved_seqs, _note = framing_reserves(out)
+    todo, left, leaked = [], {}, []
+    for r in rows:
+        split, label = str(r.get('split')), str(r.get('label'))
+        if split not in FRAMING_SPLITS:
+            why = 'split:%s' % (split,)
+        elif label not in classes:
+            why = 'label:%s' % (label,)
+        else:
+            why = ''
+        if why:
+            left[why] = left.get(why, 0) + 1
+            continue
+        if str(r.get('image_id')) in reserved_ids or (
+                r.get('sequence') and str(r['sequence']) in reserved_seqs):
+            leaked.append(r.get('uid'))
+            continue
+        todo.append(r)
+    if leaked:
+        raise SystemExit(
+            '%d %s row(s) of %s name a reserved image_id or sequence (e.g. '
+            '%s): the dataset leaks its acceptance / test set. Nothing was '
+            'cut -- rebuild it.' % (len(leaked), '/'.join(FRAMING_SPLITS),
+                                    path, leaked[:3]))
+    return todo, left
+
+
+def _decode_frame(path):
+    """A frame as production decodes it: gate_store.read_frame's bytes, PIL,
+    load(), RGB -- gate_store._cut, line for line."""
+    import io
+    from PIL import Image
+    if DETECT not in sys.path:
+        sys.path.insert(0, DETECT)
+    import gate_store
+    im = Image.open(io.BytesIO(gate_store.read_frame(path)))
+    im.load()
+    if im.mode != 'RGB':
+        im = im.convert('RGB')
+    return im
+
+
+def _frame_wh_ok(row, im):
+    """False when the crop row recorded the frame's size and the decoded
+    frame is another one (crop_sources records it for every row it cut)."""
+    fr = row.get('frame') or {}
+    return not (fr.get('w') and fr.get('h') and
+                (int(fr['w']), int(fr['h'])) != tuple(im.size))
+
+
+def production_parity(im, row, prod_path):
+    """Re-cut one row in production framing and compare it with the crop
+    the build wrote: cut_framings.compare(), plus the verdict."""
+    import io
+    import numpy as np
+    from PIL import Image
+    if DETECT not in sys.path:
+        sys.path.insert(0, DETECT)
+    import gate_store
+    got = gate_store.cut_crops(im, [(0,) + tuple(row['box'])])
+    if not got:
+        return {'uid': row.get('uid'), 'ok': False, 'why': 'below_min_side'}
+    recut = got[0][1]
+    with open(prod_path, 'rb') as fh:
+        ob = fh.read()
+    o = Image.open(io.BytesIO(ob))
+    o.load()
+    o = o.convert('RGB')
+    tol = FRAMING_EDITED_TOL_PX if row.get('framing') == 'audit_edited' else 0
+    res = {'uid': row.get('uid'), 'framing': row.get('framing'),
+           'prod_wh': list(o.size), 'recut_wh': list(recut.size),
+           'size_equal': o.size == recut.size,
+           'size_within_tol': all(abs(a - b) <= tol for a, b in
+                                  zip(o.size, recut.size))}
+    buf = io.BytesIO()
+    recut.save(buf, 'JPEG', quality=_leash_vit().JPEG_Q)
+    res['sha_equal_q95'] = (hashlib.sha256(buf.getvalue()).hexdigest()
+                            == hashlib.sha256(ob).hexdigest())
+    pixels_ok = True
+    if res['size_equal'] and not res['sha_equal_q95']:
+        # the same rectangle of the same frame differs only by JPEG noise; one
+        # pixel off differs by more than any 1-px shift of itself
+        A = np.asarray(o, dtype=np.int16)
+        B = np.asarray(recut, dtype=np.int16)
+        res['mad0'] = round(float(np.abs(A - B).mean()), 4)
+        sh = []
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            a = A[max(0, dy):A.shape[0] + min(0, dy),
+                  max(0, dx):A.shape[1] + min(0, dx)]
+            b = B[max(0, -dy):B.shape[0] + min(0, -dy),
+                  max(0, -dx):B.shape[1] + min(0, -dx)]
+            if a.size:
+                sh.append(float(np.abs(a - b).mean()))
+        res['mad_shift1_min'] = round(min(sh), 4) if sh else None
+        pixels_ok = bool(sh) and res['mad0'] <= min(sh)
+    res['ok'] = bool(res['size_within_tol'] and pixels_ok)
+    return res
+
+
+def _framing_parity_frame(job):
+    """(frame path, [(row, production crop path)]) -> [parity result]."""
+    path, items = job
+    try:
+        im = _decode_frame(path)
+    except Exception as e:                # noqa: BLE001 - counted by caller
+        return [{'uid': r.get('uid'), 'unavailable': type(e).__name__}
+                for r, _p in items]
+    out = []
+    for row, prod in items:
+        if not _frame_wh_ok(row, im):
+            out.append({'uid': row.get('uid'), 'ok': False,
+                        'why': 'frame_size_mismatch'})
+            continue
+        try:
+            out.append(production_parity(im, row, prod))
+        except OSError as e:
+            out.append({'uid': row.get('uid'), 'ok': False,
+                        'why': 'production crop unreadable: %s'
+                               % (e.strerror or e,)})
+    im.close()
+    return out
+
+
+def _framing_frame(job):
+    """Decode one frame, cut every row's box in the ViT framing.
+
+    job = (frame path, [row], part dir, frac, jpeg q). Returns
+    [(row, file record or None, skip reason)].
+    """
+    path, items, part, frac, q = job
+    lv = _leash_vit()
+    try:
+        im = _decode_frame(path)
+    except FileNotFoundError:
+        return [(r, None, 'frame_missing') for r in items]
+    except Exception as e:                # noqa: BLE001 - counted by caller
+        return [(r, None, 'frame_unreadable:' + type(e).__name__)
+                for r in items]
+    w, h = im.size
+    out = []
+    for row in items:
+        if not _frame_wh_ok(row, im):
+            out.append((row, None, 'frame_size_mismatch'))
+            continue
+        box = tuple(float(v) for v in row['box'])
+        a, b, c, d = lv.rect_pad(box, w, h, frac)
+        if c <= a or d <= b:
+            # cut_vit skips these too: nothing to cut
+            out.append((row, None, 'empty_rect'))
+            continue
+        cr = im.crop((a, b, c, d))
+        cr.load()
+        rel = os.path.join(str(row['split']), str(row['label']),
+                           framing_file(row['uid']))
+        dst = os.path.join(part, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        cr.save(dst + '.tmp', 'JPEG', quality=q)
+        os.replace(dst + '.tmp', dst)
+        x1, y1, x2, y2 = (int(v) for v in box)
+        p = int(frac * max(x2 - x1, y2 - y1))
+        out.append((row, {'file': rel, 'uid': row['uid'],
+                          'crop_rect': [a, b, c, d],
+                          'crop_wh': [c - a, d - b], 'frame_wh': [w, h],
+                          'clamped': (a, b, c, d) != (x1 - p, y1 - p,
+                                                      x2 + p, y2 + p),
+                          'sha256': sha256(dst)}, ''))
+    im.close()
+    return out
+
+
+def add_framing(dataset, framing=VIT_FRAMING, workers=4, force=False,
+                allow_missing_frames=0, by='', parity_n=FRAMING_PARITY_N,
+                say=print):
+    """Cut <dataset>/<framing>/ from a leash dataset's own crop rows.
+
+    Writes only inside the dataset directory: everything goes to
+    <framing>.part/ and is renamed into place once the cut is complete and
+    checked, so a failed or stopped cut leaves no half-filled <framing>/ a
+    trainer would take for a finished one. An existing <framing>/ is refused
+    unless `force`. Rows that could not be cut (no frame, a frame of another
+    size) fail the cut past `allow_missing_frames`, as the build's own crop
+    cutting does, and are named in the manifest either way. Returns the
+    manifest.
+    """
+    import collections
+    import random
+    from concurrent.futures import ThreadPoolExecutor
+    lv = _leash_vit()
+    if framing not in lv.FRAMINGS:
+        raise SystemExit('no such framing: %s (leash_vit knows %s)'
+                         % (framing, ', '.join(sorted(lv.FRAMINGS))))
+    out = os.path.normpath(dataset)
+    if not os.path.isdir(out):
+        raise SystemExit('no such dataset: %s' % (out,))
+    # A FINISHED LEASH BUILD, or one being built right now (the build runs
+    # this as its last step, before its bundle is written)
+    man = _read_json(os.path.join(out, 'bundle', 'manifest.json'))
+    if man:
+        if man.get('family') != 'leash':
+            raise SystemExit('%s is a %s dataset, not a leash one'
+                             % (out, man.get('family')))
+    elif not os.path.isdir(out + '.stage'):
+        raise SystemExit('%s has no bundle and is not being built: an '
+                         'unfinished build, nothing to cut from' % (out,))
+    dest = os.path.join(out, framing)
+    if os.path.exists(dest) and not force:
+        raise SystemExit('%s already exists -- pass --force to cut it again'
+                         % (dest,))
+    classes = FAMILIES['leash']['classes']
+    started = time.time()
+    rows, left = framing_rows(out, classes)
+    if not rows:
+        raise SystemExit('%s/crops.jsonl has no train or val row to cut'
+                         % (out,))
+    bad_box = [r.get('uid') for r in rows
+               if not (r.get('frame') or {}).get('path')
+               or len(r.get('box') or ()) != 4]
+    if bad_box:
+        raise SystemExit('%d row(s) carry no frame path or box (e.g. %s)'
+                         % (len(bad_box), bad_box[:3]))
+    frac, q = lv.FRAMINGS[framing], lv.JPEG_Q
+    say('%s: cutting %s (box + %g x long side, JPEG q%d) for %d train/val '
+        'rows%s' % (os.path.basename(out), framing, frac, q, len(rows),
+                    (' (left alone: %s)' % ', '.join(
+                        '%s %d' % kv for kv in sorted(left.items())))
+                    if left else ''))
+
+    # ---- 1. parity: the rows still reproduce the production crops ---------
+    pool = sorted(rows, key=lambda r: str(r['uid']))
+    sample = random.Random(FRAMING_SEED).sample(pool, min(parity_n,
+                                                          len(pool)))
+    jobs = collections.defaultdict(list)
+    for r in sample:
+        jobs[r['frame']['path']].append(
+            (r, os.path.join(out, str(r['split']), str(r['label']),
+                             str(r['uid']))))
+    checked = []
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for got in ex.map(_framing_parity_frame, sorted(jobs.items())):
+            checked += got
+    unavailable = [c for c in checked if 'unavailable' in c]
+    done = [c for c in checked if 'unavailable' not in c]
+    failed = [c for c in done if not c.get('ok')]
+    parity = {'seed': FRAMING_SEED, 'sampled': len(sample),
+              'checked': len(done), 'unavailable': len(unavailable),
+              'size_equal': sum(1 for c in done if c.get('size_equal')),
+              'sha_equal_q95': sum(1 for c in done
+                                   if c.get('sha_equal_q95')),
+              'failed': failed[:20], 'n_failed': len(failed),
+              'edited_tol_px': FRAMING_EDITED_TOL_PX,
+              'method': 'gate_store.cut_crops re-cut of crops.jsonl frame.path'
+                        ' + box vs <split>/<label>/<uid>: size (audit_edited '
+                        'within edited_tol_px), then bytes after a q95 '
+                        're-encode, else mean |diff| <= every 1-px shift'}
+    say('parity: %d of %d sampled rows re-cut in production framing, %d '
+        'same size, %d byte-identical after q95, %d failed, %d frames '
+        'unavailable' % (len(done), len(sample), parity['size_equal'],
+                         parity['sha_equal_q95'], len(failed),
+                         len(unavailable)))
+    if failed:
+        raise SystemExit(
+            'parity FAILED: %d of %d re-cut crops do not reproduce the '
+            'production crop the build wrote (e.g. %s) -- the frames or boxes '
+            'in crops.jsonl are not the ones those crops were cut from, and '
+            'a %s crop cut from them would be framed on something else. '
+            'Nothing was cut.' % (len(failed), len(done), failed[:2],
+                                  framing))
+    if len(unavailable) > len(sample) // 2:
+        raise SystemExit('parity: %d of %d sampled frames could not be read '
+                         '-- the check proved nothing (a drive not mounted?)'
+                         % (len(unavailable), len(sample)))
+    parity['ok'] = True
+
+    # ---- 2. cut ------------------------------------------------------------
+    part = dest + '.part'
+    shutil.rmtree(part, ignore_errors=True)
+    os.makedirs(part)
+    try:
+        jobs = collections.defaultdict(list)
+        for r in rows:
+            jobs[r['frame']['path']].append(r)
+        files, skipped = [], []
+        n = 0
+        t0 = time.time()
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+            for got in ex.map(_framing_frame,
+                              [(p, its, part, frac, q)
+                               for p, its in sorted(jobs.items())]):
+                n += 1
+                for row, rec, why in got:
+                    if rec:
+                        files.append(rec)
+                    else:
+                        skipped.append({'uid': row.get('uid'),
+                                        'split': row.get('split'),
+                                        'label': row.get('label'),
+                                        'frame': row['frame']['path'],
+                                        'reason': why})
+                if n % 200 == 0 or n == len(jobs):
+                    say('  %d/%d frames, %d crops, %.0fs'
+                        % (n, len(jobs), len(files), time.time() - t0))
+        reasons = collections.Counter(s['reason'] for s in skipped)
+        if skipped:
+            say('not cut: %s' % (', '.join('%s %d' % kv for kv in
+                                           sorted(reasons.items())),))
+        if len(skipped) > int(allow_missing_frames or 0):
+            raise SystemExit(
+                '%d row(s) could not be cut in %s (%s; e.g. %s); '
+                '--allow-missing-frames %d permits that, on the record'
+                % (len(skipped), framing, dict(reasons),
+                   [s['uid'] for s in skipped[:3]], len(skipped)))
+        files.sort(key=lambda f: f['file'])
+        counts = {'total': len(files), 'splits': {}}
+        for f in files:
+            split, label = f['file'].split(os.sep)[:2]
+            per = counts['splits'].setdefault(split, {})
+            per[label] = per.get(label, 0) + 1
+        doc = {
+            'framing': framing, 'frac': frac, 'jpeg_q': q,
+            'dataset': os.path.basename(out),
+            'layout': '%s/<split>/<label>/<uid>: the production crop\'s own '
+                      'file name (uid ends in .jpg)' % (framing,),
+            'rect': 'leash_vit.rect_pad(crops.jsonl box, frame w, h, frac): '
+                    'int() of the box, grown by int(frac x long side) on '
+                    'every side, clamped to the frame',
+            'decoder': 'gate_store.read_frame bytes, PIL decode -> RGB, as '
+                       'gate_store\'s decoder workers decode',
+            'rows': {'crops_jsonl': sum(1 for _ in _read_jsonl(
+                         os.path.join(out, 'crops.jsonl'))),
+                     'to_cut': len(rows), 'left_alone': left},
+            'crops_jsonl_sha256': sha256(os.path.join(out, 'crops.jsonl')),
+            'counts': counts,
+            'clamped': sum(1 for f in files if f['clamped']),
+            # a LIST of {uid, split, label, frame, reason}: what a reader
+            # (train_leash_vit.framing_skipped) matches a missing crop
+            # against, so a row the cut could not make is skipped for a
+            # recorded reason and never just absent
+            'skipped': skipped,
+            'skipped_n': len(skipped),
+            'skipped_reasons': dict(reasons),
+            'parity': parity,
+            # what was held out, and from where (framing_reserves)
+            'reserves': framing_reserves(out)[2],
+            'made_at': int(started),
+            'made_at_iso': time.strftime('%Y-%m-%dT%H:%M:%S',
+                                         time.localtime(started)),
+            'made_by': str(by or ''),
+            'seconds': round(time.time() - started, 1),
+            'command': {'argv': list(sys.argv), 'python': sys.executable},
+            'git': git_head(),
+            'versions': _versions(),
+            'files': files,
+        }
+        with open(os.path.join(part, 'manifest.json'), 'w') as fh:
+            json.dump(doc, fh, indent=1, sort_keys=True)
+        if os.path.exists(dest):          # --force
+            shutil.rmtree(dest)
+        os.replace(part, dest)
+    finally:
+        shutil.rmtree(part, ignore_errors=True)
+    say('%s: %d crops (%s), %d clamped at the frame edge, %d not cut'
+        % (dest, counts['total'], ', '.join(
+            '%s %s' % (s, ' '.join('%s %d' % kv for kv in sorted(c.items())))
+            for s, c in sorted(counts['splits'].items())),
+           doc['clamped'], len(skipped)))
+    return doc
+
+
+def framing_record(out, framing=VIT_FRAMING, say=print):
+    """What a build's framing step left, for the bundle manifest: the
+    summary of <out>/<framing>/manifest.json and that file's digest, or a
+    record that it is not there (said out loud: the ViT trainer refuses a
+    leash dataset without it)."""
+    path = os.path.join(out, framing, 'manifest.json')
+    doc = _read_json(path)
+    if not doc:
+        say('WARNING: the %s step left no %s/manifest.json -- the ViT leash '
+            'trainer will refuse this dataset until `build_dataset.py '
+            '--family leash --add-framing %s --dataset %s` is run'
+            % (framing, framing, framing, os.path.basename(out)))
+        return {framing: {'path': os.path.join(framing, 'manifest.json'),
+                          'missing': True}}
+    return {framing: {'path': os.path.join(framing, 'manifest.json'),
+                      'sha256': sha256(path), 'frac': doc.get('frac'),
+                      'jpeg_q': doc.get('jpeg_q'),
+                      'counts': doc.get('counts'),
+                      'clamped': doc.get('clamped'),
+                      'skipped': doc.get('skipped_n'),
+                      'skipped_reasons': doc.get('skipped_reasons'),
+                      'parity': {k: (doc.get('parity') or {}).get(k)
+                                 for k in ('ok', 'sampled', 'checked',
+                                           'size_equal', 'sha_equal_q95',
+                                           'unavailable')}}}
+
+
 def build(family, out=None, by='', duckdb_python=None, crop_python=None,
           keep_stage=False, no_export=False, no_embed_dedup=False, now=None,
           ls_export_path=None, detect_root=None, s3_python=None, workers=4,
@@ -1536,10 +2131,13 @@ def build(family, out=None, by='', duckdb_python=None, crop_python=None,
 
     # 5, not 4: the classify path gained the embedding-dedup step, and a
     # bar that reaches 4 of 4 with a whole cluster pass still to run tells
-    # the page the build hung at "done".
-    steps_total = 5
+    # the page the build hung at "done". 6 for the leash model, which also
+    # cuts the ViT framing after the verify.
+    steps_total = 6 if family == 'leash' else 5
     run = Runner(os.path.join(stage, 'build_log.txt'), steps_total)
     extras = {}
+    size_ref_doc = None
+    framings = None
     try:
         run.say('building %s (%s) from %s' % (name, spec['title'], base))
         run.progress(0, 'exporting the hand-drawn boxes')
@@ -1669,13 +2267,18 @@ def build(family, out=None, by='', duckdb_python=None, crop_python=None,
                             str(int(allow_missing_frames))]
             run.run('crop_sources', collect)
             manifest_rows = os.path.join(stage, 'crops.jsonl')
-            # THE YARDSTICK, the store the model will be judging. Without a
-            # configured one this is the gen-1 store, said out loud.
-            size_root = size_ref_root or _cfg('size_ref_root') or detect_root
+            # THE YARDSTICK, the store the model will be judging: the live
+            # store unless one is given (size_ref_choice). The ledgers' own
+            # gen-1 store only when there is no live one, said out loud --
+            # and the manifest records which, and why.
+            size_root, size_why = size_ref_choice(size_ref_root, detect_root)
+            size_ref_doc = {'root': size_root, 'source': size_why}
             if size_root == detect_root:
-                run.say('size reference: the ledgers\' own store (%s) -- set '
-                        'size_ref_root to the store production judges'
-                        % (detect_root,))
+                run.say('size reference: the ledgers\' own store (%s) -- %s; '
+                        'set size_ref_root to the store production judges'
+                        % (detect_root, size_why))
+            else:
+                run.say('size reference: %s -- %s' % (size_root, size_why))
             size_ref = os.path.join(stage, 'size_ref.json')
             run.run('size_reference',
                     [sys.executable, os.path.join(DETECT, 'crop_sources.py'),
@@ -1727,6 +2330,24 @@ def build(family, out=None, by='', duckdb_python=None, crop_python=None,
                     [sys.executable,
                      os.path.join(DETECT, 'rebuild_crop_dataset.py'),
                      '--verify-only', out])
+            if family == 'leash':
+                # THE PROMOTED LEASH MODEL'S OWN PIXELS: every train/val row
+                # cut again in the ViT framing (pad050), from the same frame
+                # and box, after the set is split and verified -- so the
+                # rows it is cut for are exactly the ones the dataset kept.
+                # A step of its own (the CLI's --add-framing), so it is
+                # logged, timed and recorded like the others.
+                run.progress(4, 'cutting the ViT framing (%s)'
+                             % (VIT_FRAMING,))
+                run.run('vit_framing',
+                        [sys.executable,
+                         os.path.join(DETECT, 'build_dataset.py'),
+                         '--family', 'leash', '--add-framing', VIT_FRAMING,
+                         '--dataset', out, '--workers', str(int(workers)),
+                         '--allow-missing-frames',
+                         str(int(allow_missing_frames))]
+                        + (['--by', str(by)] if by else []))
+                framings = framing_record(out, VIT_FRAMING, say=run.say)
             extras = _read_json(os.path.join(stage, 'collect_counts.json'))
         run.progress(steps_total - 1, 'listing what came out')
         files, counts = inventory(out, family)
@@ -1776,6 +2397,10 @@ def build(family, out=None, by='', duckdb_python=None, crop_python=None,
             # reserves were held out (with digests), and the framing used.
             'crops': crop_record or None,
             'detect_root': detect_root,
+            # the store the size report measured against, and why that one
+            'size_ref': size_ref_doc,
+            # the leash build's ViT framing (pad050/manifest.json, digested)
+            'framings': framings,
             'steps': run.steps,
             # WHAT WAS RUN, exactly. Reproducing a build means running the
             # same argv under the same interpreters against the same
@@ -1947,12 +2572,38 @@ def main(argv=None):
                     help='crop models, OPT-IN: after the split and the '
                          'creator cap, balance each split\'s positive rate '
                          'per crop short-side band. Off by default; recorded')
+    ap.add_argument('--add-framing', metavar='FRAMING',
+                    help='leash only, and builds nothing: cut the ViT '
+                         'leash model\'s framing (%s) into an EXISTING leash '
+                         'dataset (--dataset), from its own crops.jsonl rows '
+                         '-- what every leash build now does as its last '
+                         'step. Writes only <dataset>/<FRAMING>/' % (
+                             VIT_FRAMING,))
+    ap.add_argument('--dataset', metavar='NAME',
+                    help='with --add-framing: the dataset, by name under the '
+                         'training root (or a path)')
+    ap.add_argument('--force', action='store_true',
+                    help='with --add-framing: cut again over an existing '
+                         '<dataset>/<FRAMING>/')
     ap.add_argument('--list', action='store_true',
                     help='what can be built, and what it would read')
     ap.add_argument('--dry-run', action='store_true',
                     help='say what would be read and what it would be '
                          'called, and build nothing')
     a = ap.parse_args(argv)
+    if a.add_framing:
+        if a.family != 'leash':
+            ap.error('--add-framing is for --family leash (the ViT leash '
+                     'model\'s crops)')
+        _dying_cleans_up()
+        if DETECT not in sys.path:
+            sys.path.insert(0, DETECT)
+        import crop_sources
+        crop_sources.low_priority()        # the drives are shared
+        add_framing(resolve_dataset(a.dataset), a.add_framing,
+                    workers=a.workers, force=a.force,
+                    allow_missing_frames=a.allow_missing_frames, by=a.by)
+        return 0
     if a.list or not a.family:
         root = None
         try:
@@ -1984,6 +2635,9 @@ def main(argv=None):
     if a.dry_run:
         print('would build %s in %s' % (new_name(a.family, variant=variant),
                                         training_root()))
+        if a.family == 'leash':
+            print('  then: the ViT framing (%s/) cut from the kept rows'
+                  % (VIT_FRAMING,))
         if FAMILIES[a.family]['kind'] == 'classify':
             print('  rebalance: %s%s' % (variant['variant'],
                                          (' (' + ' '.join(flags) + ')')

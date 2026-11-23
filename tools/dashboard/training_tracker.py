@@ -658,7 +658,11 @@ def discover(root, projects=None):
 def summarize(run, live=None, registry=None):
     """Everything the tracker needs about one run, computed once."""
     rows = read_results(os.path.join(run['dir'], 'results.csv'))
-    task = task_of(rows) or ('classify' if 'cls' in str(
+    # The ViT leash trainer (tools/detect/train_leash_vit.py) writes an
+    # args.yaml and a results.csv too, under runs/vit/, and says so in
+    # `trainer: vit`: no ultralytics columns, so no ultralytics task.
+    vit = (run.get('args') or {}).get('trainer') == 'vit'
+    task = 'vit' if vit else task_of(rows) or ('classify' if 'cls' in str(
         (run.get('args') or {}).get('model', '')) else None)
     version = ultra_version(run['dir']) if task == 'detect' else None
     det_w = det_weights(version) or DET_W_84
@@ -672,6 +676,13 @@ def summarize(run, live=None, registry=None):
     args = run.get('args') or {}
 
     epochs_planned = int(args.get('epochs') or 0) or None
+    # A RUN STOPPED ON PURPOSE BEFORE ITS SCHEDULE ENDS. The ViT recipe is a
+    # 12-epoch cosine stopped at epoch 4 (`stop_at`), and read as 4 of 12 a
+    # finished run showed as interrupted to everyone. The same rule as the
+    # /train page's run state: the run's length is the smaller of the two.
+    stop_at = int(_num(args.get('stop_at')) or 0)
+    if epochs_planned and stop_at:
+        epochs_planned = min(epochs_planned, stop_at)
     patience = int(args.get('patience') or 0) or None
     done = len(rows)
     since_best = (done - 1 - bi) if bi is not None else None
@@ -698,6 +709,12 @@ def summarize(run, live=None, registry=None):
             secs = None
 
     head_key, head_label = HEADLINE.get(task, (None, ''))
+    if vit:
+        # val balanced accuracy when the run held val out; the final fit
+        # trains on train + val, and its only number is the training loss
+        head_key, head_label = (('val_ba', 'val balanced accuracy')
+                                if rows and 'val_ba' in rows[0] else
+                                ('train_loss', 'train loss'))
     curve = [r.get(head_key) for r in rows] if head_key else []
     tr, va = loss_series(rows)
 
@@ -751,7 +768,7 @@ def summarize(run, live=None, registry=None):
         'ultralytics': version, 'fitness_uncertain': formula_uncertain,
         'fitness_formula': ('mAP50-95' if det_w == DET_W_84 else
                             '0.1*mAP50 + 0.9*mAP50-95') if task == 'detect'
-                           else '(top1 + top5) / 2',
+                           else None if vit else '(top1 + top5) / 2',
         'curve': curve, 'train_loss': tr, 'val_loss': va,
         'loss_label': loss_label(rows),
         'live': bool(live), 'pid': live['pid'] if live else None,

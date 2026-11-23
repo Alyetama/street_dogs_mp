@@ -94,7 +94,11 @@ def prep_crop(crop, res, roundtrip=True):
     return np.asarray(canvas, dtype=np.uint8)
 
 
-def read_config(model_dir):
+def read_config(model_dir, allow_smoke=False):
+    """config.json of a model directory, refused unless it is a DINOv3 leash
+    fit in a known framing. A smoke-test fit (a few crops, one short epoch)
+    is refused too, unless allow_smoke: only the trainer's own reload check
+    and its tests open one on purpose -- gate_store never passes it."""
     with open(os.path.join(model_dir, 'config.json')) as fh:
         cfg = json.load(fh)
     if cfg.get('model_id') != MODEL_ID:
@@ -103,7 +107,7 @@ def read_config(model_dir):
     if cfg.get('framing') not in FRAMINGS:
         raise ValueError(f'{model_dir}: framing {cfg.get("framing")!r} is '
                          f'not one of {sorted(FRAMINGS)}')
-    if cfg.get('smoke'):
+    if cfg.get('smoke') and not allow_smoke:
         raise ValueError(f'{model_dir} is a smoke-test fit')
     return cfg
 
@@ -173,13 +177,13 @@ def _frozen_sha256(backbone):
     return h.hexdigest()
 
 
-def load(model_dir, device='cuda'):
+def load(model_dir, device='cuda', allow_smoke=False):
     """-> (net, cfg, torch.device). Refuses when the saved tensors or the
     frozen backbone in the local HF cache are not the ones the model was fit
-    with."""
+    with. allow_smoke: see read_config()."""
     import torch
     from transformers import AutoModel
-    cfg = read_config(model_dir)
+    cfg = read_config(model_dir, allow_smoke=allow_smoke)
     dev = torch.device(device)
     sp = os.path.join(model_dir, 'trainable.pt')
     with open(sp, 'rb') as fh:

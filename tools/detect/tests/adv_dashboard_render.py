@@ -1856,6 +1856,41 @@ def check_training_tracker():
         if not rec or rec.get('name') != 'run_a':
             bad.append('t7b a resumed run is invisible again: %r' % (rec,))
 
+        # t8 -- A ViT RUN THAT STOPPED WHERE ITS RECIPE SAYS IS FINISHED. The
+        # leash trainer (train_leash_vit.py) runs a 12-epoch cosine schedule
+        # and stops at stop_at 4 on purpose; read as 4 of 12 every finished
+        # ViT run showed as "interrupted" on the members' panel, with no
+        # metric. Its args.yaml is the trainer's own (quoted strings,
+        # trainer: "vit"), its results.csv has no ultralytics column.
+        vroot = os.path.join(tmp, 'vitroot')
+        vrun = os.path.join(vroot, 'runs', 'vit', 'leash-models', 'vrun')
+        os.makedirs(vrun)
+        with open(os.path.join(vrun, 'args.yaml'), 'w') as fh:
+            fh.write('framing: "pad050"\nepochs: 12\nstop_at: 4\n'
+                     'batch: 16\ntrainer: "vit"\nholdout: "none"\n')
+        with open(os.path.join(vrun, 'results.csv'), 'w') as fh:
+            fh.write('epoch,train_loss,lr\n1,0.3221,0.001\n2,0.1794,0.00098\n'
+                     '3,0.1317,0.00092\n4,0.0902,0.00083\n')
+        got = {r['name']: r for r in tt.collect(vroot)}.get('vrun') or {}
+        if got.get('status') != 'completed' or \
+                got.get('epochs_planned') != 4:
+            bad.append('t8 a ViT run that ran its stop_at 4 of a 12-epoch '
+                       'schedule reads %r, %r of %r epochs -- not completed'
+                       % (got.get('status'), got.get('epochs_done'),
+                          got.get('epochs_planned')))
+        if got.get('last_headline') != 0.0902 or \
+                got.get('headline_label') != 'train loss':
+            bad.append('t8 a finished ViT run shows no metric: %r = %r'
+                       % (got.get('headline_label'),
+                          got.get('last_headline')))
+        # ...and one stopped short of its stop_at is still interrupted
+        with open(os.path.join(vrun, 'results.csv'), 'w') as fh:
+            fh.write('epoch,train_loss,lr\n1,0.3221,0.001\n')
+        got = {r['name']: r for r in tt.collect(vroot)}.get('vrun') or {}
+        if got.get('status') != 'interrupted':
+            bad.append('t8 a ViT run killed after 1 of its 4 epochs reads %r'
+                       % (got.get('status'),))
+
         # t4 -- none of them wrote an epoch
         states = {r['name']: r['status']
                   for r in tt.collect(os.path.join(tmp, 'root'))}

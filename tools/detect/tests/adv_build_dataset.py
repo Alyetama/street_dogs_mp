@@ -1266,6 +1266,681 @@ def cli_checks(bad):
                 bad.append('--dry-run created the dataset it described')
 
 
+# ── the ViT leash framing (pad050) and the size reference ──────────────────
+# The promoted leash model is a DINOv3 ViT trained on crops cut WIDER than
+# production's: the box grown by half its long side, JPEG q95, from the
+# full-resolution frame. A leash build now cuts them itself (pad050/), and an
+# existing leash dataset can be given them (--add-framing). Synthetic frames
+# here (random noise, so a crop one pixel off is a different crop); the real
+# frames only in the last, optional check. Each check returns its failures;
+# the MUTANTS put the wrong behaviour back and require a check to FAIL -- a
+# check that passes either way proves nothing (adv_bundle_record's style).
+
+def _mutated(fn, old, new):
+    """fn re-compiled from its own source with `old` -> `new`, in a copy of
+    its module's namespace (the real function is left alone)."""
+    import inspect
+    src = inspect.getsource(fn)
+    if src.count(old) != 1:
+        raise AssertionError('mutant anchor %r not found once in %s'
+                             % (old, fn.__name__))
+    ns = dict(fn.__globals__)
+    exec(compile(src.replace(old, new), fn.__code__.co_filename, 'exec'), ns)
+    return ns[fn.__name__]
+
+
+def _mutant(bd, fn, old, new, check):
+    def run():
+        name = fn.__name__
+        saved = getattr(bd, name)
+        setattr(bd, name, _mutated(fn, old, new))
+        try:
+            return check(bd)
+        finally:
+            setattr(bd, name, saved)
+    return run
+
+
+def _quiet(fn, *a, **k):
+    import contextlib
+    import io
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*a, **k)
+
+
+# (uid, split, label, frame, box, image_id, sequence): one of them is a test
+# row (never cut), two sit on a frame edge (clamped)
+FX_ROWS = (
+    ('la_100_d0.jpg', 'train', 'leashed', 0, (50.7, 40.2, 120.9, 100.5),
+     '100', 'sA'),
+    ('ls_101_b0.jpg', 'train', 'unleashed', 0, (5.0, 5.0, 60.3, 50.9),
+     '101', 'sB'),
+    ('la_102_d1.jpg', 'val', 'leashed', 1, (200.2, 100.0, 300.6, 220.4),
+     '102', 'sC'),
+    ('lc_103_d0.jpg', 'val', 'unleashed', 1, (10.0, 200.0, 80.0, 290.0),
+     '103', 'sD'),
+    ('la_104_d0.jpg', 'test', 'leashed', 2, (100.0, 100.0, 150.0, 160.0),
+     '104', 'sE'),
+)
+
+
+def _fx_decode(path):
+    from PIL import Image
+    im = Image.open(path)
+    im.load()
+    return im.convert('RGB')
+
+
+def _fixture(root, rows=FX_ROWS, wrong_framing=False, shift=False):
+    """A finished leash dataset of synthetic frames: crops.jsonl, the
+    production crops (gate_store.cut_crops, q95) at <split>/<label>/<uid>,
+    reserves.json and a bundle. `wrong_framing` writes the production crops
+    in another framing; `shift` cuts the first row's one pixel to the
+    right."""
+    import numpy as np
+    from PIL import Image
+    import gate_store
+    ds = os.path.join(root, 'leash_20990101_abcdef')
+    fr = os.path.join(root, 'frames')
+    os.makedirs(os.path.join(ds, 'bundle'))
+    os.makedirs(fr, exist_ok=True)
+    rng = np.random.RandomState(0)
+    frames = []
+    for i in range(3):
+        p = os.path.join(fr, 'f%d.jpg' % i)
+        Image.fromarray(rng.randint(0, 255, (300, 400, 3), np.uint8)).save(
+            p, 'JPEG', quality=95)
+        frames.append(p)
+    with open(os.path.join(ds, 'crops.jsonl'), 'w') as fh:
+        for uid, split, label, f, box, iid, seq in rows:
+            fh.write(json.dumps({
+                'uid': uid, 'split': split, 'label': label, 'box': list(box),
+                'image_id': iid, 'sequence': seq, 'group': seq,
+                'family': 'leash', 'framing': 'cut_crops',
+                'source': 'leash_audit',
+                'frame': {'path': frames[f], 'w': 400, 'h': 300}}) + '\n')
+            if split not in ('train', 'val'):
+                continue
+            im = _fx_decode(frames[f])
+            b = list(box)
+            if shift and uid == FX_ROWS[0][0]:
+                # one crop, away from every edge: the same size, one pixel
+                # to the right -- only the pixel comparison can see it
+                b = [b[0] + 1, b[1], b[2] + 1, b[3]]
+            if wrong_framing:
+                x1, y1, x2, y2 = (int(v) for v in b)
+                p = int(0.5 * max(x2 - x1, y2 - y1))
+                crop = im.crop((max(0, x1 - p), max(0, y1 - p),
+                                min(400, x2 + p), min(300, y2 + p)))
+            else:
+                crop = gate_store.cut_crops(im, [(0,) + tuple(b)])[0][1]
+            d = os.path.join(ds, split, label)
+            os.makedirs(d, exist_ok=True)
+            crop.save(os.path.join(d, uid), 'JPEG', quality=95)
+    with open(os.path.join(ds, 'reserves.json'), 'w') as fh:
+        json.dump([{'image_ids': ['999'], 'sequences': ['sR']}], fh)
+    with open(os.path.join(ds, 'bundle', 'manifest.json'), 'w') as fh:
+        json.dump({'family': 'leash'}, fh)
+    return ds, frames
+
+
+def _want_pad050(frame, box):
+    """The promoted model's crop of one box, computed here from the recipe
+    (NOT through leash_vit.rect_pad): int() of the box, grown by
+    int(0.5 x long side), clamped, JPEG q95 -> its bytes."""
+    import io
+    im = _fx_decode(frame)
+    x1, y1, x2, y2 = (int(v) for v in box)
+    p = int(0.5 * max(x2 - x1, y2 - y1))
+    cr = im.crop((max(0, x1 - p), max(0, y1 - p), min(im.width, x2 + p),
+                  min(im.height, y2 + p)))
+    buf = io.BytesIO()
+    cr.save(buf, 'JPEG', quality=95)
+    return hashlib.sha256(buf.getvalue()).hexdigest()
+
+
+def check_pad050_cut(bd):
+    """Every train/val row, cut in pad050 at q95, at the production crop's
+    own relative path; no test row; the manifest says so."""
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_pad050_')
+    try:
+        ds, frames = _fixture(tmp)
+        doc = _quiet(bd.add_framing, ds, 'pad050', workers=2)
+        for uid, split, label, f, box, _i, _s in FX_ROWS:
+            got = os.path.join(ds, 'pad050', split, label, uid)
+            if split == 'test':
+                if os.path.exists(got) or os.path.isdir(
+                        os.path.join(ds, 'pad050', 'test')):
+                    bad.append('a test row was cut into pad050/: %s' % (uid,))
+                continue
+            if not os.path.isfile(got):
+                bad.append('no pad050 crop for %s/%s/%s' % (split, label, uid))
+            elif bd.sha256(got) != _want_pad050(frames[f], box):
+                bad.append('%s is not the box + int(0.5 x long side) at q95 '
+                           'of its frame' % (uid,))
+        if (doc.get('frac'), doc.get('jpeg_q')) != (0.5, 95):
+            bad.append('the manifest records frac %r, q %r'
+                       % (doc.get('frac'), doc.get('jpeg_q')))
+        if doc.get('counts') != {'total': 4, 'splits': {
+                'train': {'leashed': 1, 'unleashed': 1},
+                'val': {'leashed': 1, 'unleashed': 1}}}:
+            bad.append('the manifest counts %r' % (doc.get('counts'),))
+        if (doc.get('rows') or {}).get('left_alone') != {'split:test': 1}:
+            bad.append('the test row is not recorded as left alone: %r'
+                       % ((doc.get('rows') or {}).get('left_alone'),))
+        if doc.get('clamped') != 2:
+            bad.append('%r crops clamped at the frame edge, want 2'
+                       % (doc.get('clamped'),))
+        par = doc.get('parity') or {}
+        if not par.get('ok') or par.get('checked') != 4 or \
+                par.get('sha_equal_q95') != 4:
+            bad.append('the parity record is %r' % (par,))
+        on_disk = bd._read_json(os.path.join(ds, 'pad050', 'manifest.json'))
+        if len(on_disk.get('files') or ()) != 4 or not all(
+                f.get('sha256') == bd.sha256(os.path.join(
+                    ds, 'pad050', f['file'])) for f in on_disk['files']):
+            bad.append('pad050/manifest.json does not list every crop with '
+                       'its digest')
+        if os.path.exists(os.path.join(ds, 'pad050.part')):
+            bad.append('the .part directory was left behind')
+    except SystemExit as e:
+        bad.append('the cut refused: %s' % (e,))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_pad050_never_reserved(bd):
+    """A train row naming a reserved image_id or sequence stops the cut, and
+    nothing is written."""
+    bad = []
+    for which, row in (
+            ('image_id', ('la_105_d0.jpg', 'train', 'leashed', 2,
+                          (100.0, 100.0, 150.0, 160.0), '999', 'sF')),
+            ('sequence', ('la_106_d0.jpg', 'train', 'leashed', 2,
+                          (100.0, 100.0, 150.0, 160.0), '106', 'sR'))):
+        tmp = tempfile.mkdtemp(prefix='adv_bd_pad050r_')
+        try:
+            ds, _f = _fixture(tmp, FX_ROWS + (row,))
+            try:
+                _quiet(bd.add_framing, ds, 'pad050', workers=2)
+                bad.append('a train row with a reserved %s was cut' % (which,))
+            except SystemExit as e:
+                if 'reserved' not in str(e):
+                    bad.append('the reserve refusal says: %s' % (e,))
+            if os.path.exists(os.path.join(ds, 'pad050')):
+                bad.append('a refused cut (reserved %s) left pad050/'
+                           % (which,))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_pad050_reserves_on_record(bd):
+    """What was held out has to be ON RECORD before anything is cut, and the
+    family's frozen files are checked as well as the dataset's own list:
+    no reserves.json refuses the cut (unless the rebuild recorded
+    --no-reserve), and a row of the frozen test set is refused even when
+    reserves.json does not list it."""
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_pad050o_')
+    data = os.path.join(tmp, 'data')
+    os.makedirs(data)
+    # the family's frozen files, here rather than the repo's: an acceptance
+    # set by image_id, a test set by image_id and sequence
+    for name, doc in (('leash_acceptance_set.json', {'image_ids': ['777']}),
+                      ('leash_test_v1.json', {'image_ids': ['778'],
+                                              'sequences': ['sT']})):
+        with open(os.path.join(data, name), 'w') as fh:
+            json.dump(doc, fh)
+    saved = bd.D
+    bd.D = lambda *p: os.path.join(data, *p)
+    try:
+        # 1. no reserves.json: refused, nothing cut
+        ds, _f = _fixture(os.path.join(tmp, 'a'))
+        os.remove(os.path.join(ds, 'reserves.json'))
+        try:
+            _quiet(bd.add_framing, ds, 'pad050', workers=2)
+            bad.append('a dataset with no reserves.json was cut')
+        except SystemExit as e:
+            if 'reserves.json' not in str(e):
+                bad.append('no reserves.json refused as: %s' % (e,))
+        if os.path.exists(os.path.join(ds, 'pad050')):
+            bad.append('a refused cut (no reserves.json) left pad050/')
+        # ...unless the rebuild recorded --no-reserve, and then it says so
+        with open(os.path.join(ds, 'rebuild_manifest.json'), 'w') as fh:
+            json.dump({'no_reserve': True}, fh)
+        try:
+            doc = _quiet(bd.add_framing, ds, 'pad050', workers=2)
+            if 'no-reserve' not in str(doc.get('reserves')):
+                bad.append('a --no-reserve cut does not say so: %r'
+                           % (doc.get('reserves'),))
+        except SystemExit as e:
+            bad.append('a --no-reserve dataset was refused: %s' % (e,))
+        # 2. a frozen test row reserves.json does not list: by image_id,
+        # and by sequence
+        for which, row in (
+                ('image_id', ('la_107_d0.jpg', 'train', 'leashed', 2,
+                              (100.0, 100.0, 150.0, 160.0), '778', 'sG')),
+                ('sequence', ('la_108_d0.jpg', 'val', 'leashed', 2,
+                              (100.0, 100.0, 150.0, 160.0), '108', 'sT'))):
+            ds, _f = _fixture(os.path.join(tmp, 'b_' + which),
+                              FX_ROWS + (row,))
+            try:
+                _quiet(bd.add_framing, ds, 'pad050', workers=2)
+                bad.append('a row of the frozen test set (by %s) that '
+                           'reserves.json does not list was cut' % (which,))
+            except SystemExit as e:
+                if 'reserved' not in str(e):
+                    bad.append('the frozen-set refusal says: %s' % (e,))
+        # and a clean dataset still cuts, recording where its reserves came
+        # from
+        ds, _f = _fixture(os.path.join(tmp, 'c'))
+        try:
+            doc = _quiet(bd.add_framing, ds, 'pad050', workers=2)
+            if 'leash_test_v1.json' not in str(doc.get('reserves')):
+                bad.append('the manifest does not record the frozen files '
+                           'checked: %r' % (doc.get('reserves'),))
+        except SystemExit as e:
+            bad.append('a clean dataset was refused: %s' % (e,))
+    finally:
+        bd.D = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_pad050_parity_bites(bd):
+    """Production crops that crops.jsonl's frame + box do not reproduce --
+    framed otherwise, or one pixel off at the same size -- fail the step."""
+    bad = []
+    for kind, kw in (('another framing', {'wrong_framing': True}),
+                     ('a one-pixel shift', {'shift': True})):
+        tmp = tempfile.mkdtemp(prefix='adv_bd_pad050p_')
+        try:
+            ds, _f = _fixture(tmp, **kw)
+            try:
+                _quiet(bd.add_framing, ds, 'pad050', workers=2)
+                bad.append('production crops in %s passed the parity check'
+                           % (kind,))
+            except SystemExit as e:
+                if 'parity' not in str(e):
+                    bad.append('the parity failure says: %s' % (e,))
+            if os.path.exists(os.path.join(ds, 'pad050')):
+                bad.append('a failed parity check (%s) left pad050/' % (kind,))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_pad050_refusals(bd):
+    """An existing pad050/ needs --force; a frame that is gone fails the cut
+    unless allowed, and an allowed one is named in the manifest; the CLI
+    takes a bare name under the training root."""
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_pad050x_')
+    old_env = os.environ.get('TRAINING_ROOT')
+    try:
+        ds, frames = _fixture(tmp)
+        _quiet(bd.add_framing, ds, 'pad050', workers=2)
+        try:
+            _quiet(bd.add_framing, ds, 'pad050', workers=2)
+            bad.append('a second cut over an existing pad050/ was not refused')
+        except SystemExit as e:
+            if '--force' not in str(e):
+                bad.append('the existing-pad050 refusal says: %s' % (e,))
+        doc = _quiet(bd.add_framing, ds, 'pad050', workers=2, force=True)
+        if doc.get('counts', {}).get('total') != 4:
+            bad.append('--force did not cut again: %r' % (doc.get('counts'),))
+        # frame 1 (both val rows) gone, as a drive that is not mounted: the
+        # parity sample counts it unavailable (2 of 4, not over half), and
+        # the cut must COUNT the two rows rather than leave them out quietly
+        os.unlink(frames[1])
+        try:
+            _quiet(bd.add_framing, ds, 'pad050', workers=2, force=True)
+            bad.append('rows with no frame were dropped from pad050/ without '
+                       '--allow-missing-frames')
+        except SystemExit as e:
+            if '--allow-missing-frames' not in str(e):
+                bad.append('the missing-frame refusal says: %s' % (e,))
+        if bd._read_json(os.path.join(ds, 'pad050', 'manifest.json')).get(
+                'counts', {}).get('total') != 4:
+            bad.append('a refused --force cut damaged the pad050/ already '
+                       'there')
+        doc = _quiet(bd.add_framing, ds, 'pad050', workers=2, force=True,
+                     allow_missing_frames=2)
+        sk = doc.get('skipped') or []
+        if doc.get('skipped_n') != 2 or \
+                doc.get('skipped_reasons') != {'frame_missing': 2} or \
+                sorted(s.get('uid') for s in sk) != ['la_102_d1.jpg',
+                                                     'lc_103_d0.jpg']:
+            bad.append('the allowed missing frames are not named: %r' % (sk,))
+        # by name, under the training root
+        os.environ['TRAINING_ROOT'] = tmp
+        if bd.resolve_dataset(os.path.basename(ds)) != ds:
+            bad.append('--dataset NAME does not resolve under the training '
+                       'root: %r' % (bd.resolve_dataset(os.path.basename(ds)),))
+        # a dataset that is not a leash one
+        with open(os.path.join(ds, 'bundle', 'manifest.json'), 'w') as fh:
+            json.dump({'family': 'dogbin'}, fh)
+        try:
+            _quiet(bd.add_framing, ds, 'pad050', force=True)
+            bad.append('a dog-bin dataset was given leash pad050 crops')
+        except SystemExit:
+            pass
+    except SystemExit as e:
+        bad.append('refused unexpectedly: %s' % (e,))
+    finally:
+        if old_env is None:
+            os.environ.pop('TRAINING_ROOT', None)
+        else:
+            os.environ['TRAINING_ROOT'] = old_env
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_size_ref_default(bd):
+    """With no --size-ref-root and no config key, the size report measures
+    against the LIVE store (data/detect_root.txt), and says so."""
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_sizeref_')
+    real_d, real_cfg = bd.D, bd._cfg
+    try:
+        live = os.path.join(tmp, 'detect_live')
+        os.makedirs(live)
+        with open(os.path.join(tmp, 'detect_root.txt'), 'w') as fh:
+            fh.write(live + '\n')
+        bd.D = lambda *p: os.path.join(tmp, *p)
+        bd._cfg = lambda key: None
+        got, why = bd.size_ref_choice(None, '/the/gen1/store')
+        if got != live or 'live' not in why:
+            bad.append('the default size reference is %r (%s), not the live '
+                       'store' % (got, why))
+        if bd.size_ref_choice('/given', '/g1')[0] != '/given':
+            bad.append('--size-ref-root does not win')
+        bd._cfg = lambda key: '/from/config' if key == 'size_ref_root' \
+            else None
+        if bd.size_ref_choice(None, '/g1')[0] != '/from/config':
+            bad.append('the size_ref_root config key does not win over the '
+                       'live store')
+        bd._cfg = lambda key: None
+        os.unlink(os.path.join(tmp, 'detect_root.txt'))
+        got, why = bd.size_ref_choice(None, '/g1')
+        if got != '/g1' or 'detect_root.txt' not in why:
+            bad.append('with no live store the fallback is %r (%s)'
+                       % (got, why))
+    finally:
+        bd.D, bd._cfg = real_d, real_cfg
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+def check_build_cuts_framing(bd):
+    """Through build(): a leash build runs the pad050 step after the verify,
+    on its own output, and records it; the size reference is the live store,
+    recorded; a dog-bin build cuts no pad050."""
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_buildfr_')
+    root = os.path.join(tmp, 'root')
+    os.makedirs(os.path.join(root, 'leash_v2'))
+    os.makedirs(os.path.join(root, 'dogbin_v5'))
+    live = os.path.join(tmp, 'detect_live')
+    os.makedirs(live)
+    with open(os.path.join(tmp, 'detect_root.txt'), 'w') as fh:
+        fh.write(live + '\n')
+    for fam in ('dogbin', 'leash'):
+        for name in bd.FAMILIES[fam]['reserves']:
+            with open(os.path.join(tmp, name), 'w') as fh:
+                json.dump({'image_ids': ['1'], 'sequences': ['s']}, fh)
+    os.makedirs(os.path.join(tmp, 'gen1'))
+    with open(os.path.join(tmp, 'gen1', 'status.json'), 'w') as fh:
+        json.dump({'gen': 1}, fh)
+    export = os.path.join(tmp, 'export.json')
+    with open(export, 'w') as fh:
+        json.dump([], fh)
+    calls = []
+
+    def fake_run(self, name, argv, cwd=None, env=None):
+        calls.append((name, argv))
+        if name == 'rebuild_crop_dataset':
+            out = argv[argv.index('--out') + 1]
+            for split in ('train', 'val'):
+                os.makedirs(os.path.join(out, split, 'x'), exist_ok=True)
+        if name == 'vit_framing':
+            out = argv[argv.index('--dataset') + 1]
+            os.makedirs(os.path.join(out, 'pad050'))
+            with open(os.path.join(out, 'pad050', 'manifest.json'),
+                      'w') as fh:
+                json.dump({'frac': 0.5, 'jpeg_q': 95,
+                           'counts': {'total': 3},
+                           'parity': {'ok': True}}, fh)
+        self.steps.append({'name': name, 'argv': argv, 'exit_code': 0,
+                           'seconds': 0.0})
+        return 0
+
+    saved = (bd.Runner.run, bd.git_head, bd.D, bd._cfg,
+             os.environ.get('TRAINING_ROOT'))
+    try:
+        bd.Runner.run = fake_run
+        bd.git_head = lambda: {'commit': 'x', 'dirty': False}
+        bd.D = lambda *p: os.path.join(tmp, *p)
+        bd._cfg = lambda key: None
+        os.environ['TRAINING_ROOT'] = root
+        man = _quiet(bd.build, 'leash', detect_root=os.path.join(tmp, 'gen1'),
+                     ls_export_path=export, workers=3, by='tester',
+                     allow_missing_frames=2)
+        names = [n for n, _a in calls]
+        if 'vit_framing' not in names:
+            bad.append('a leash build cuts no pad050: %r' % (names,))
+        else:
+            if names.index('vit_framing') < names.index('verify_dataset'):
+                bad.append('pad050 is cut before the dataset is verified')
+            argv = dict(calls)['vit_framing']
+            want = ['--family', 'leash', '--add-framing', 'pad050',
+                    '--dataset', man['out']]
+            if argv[2:8] != want or not argv[1].endswith('build_dataset.py'):
+                bad.append('the pad050 step ran %r' % (argv,))
+            if argv[argv.index('--workers') + 1] != '3':
+                bad.append('the pad050 step does not use the build\'s '
+                           'workers: %r' % (argv,))
+            # the build's missing-frame allowance reaches the cut: allowed
+            # for the crops, a frame missing again must not fail pad050
+            if '--allow-missing-frames' not in argv or argv[argv.index(
+                    '--allow-missing-frames') + 1] != '2':
+                bad.append('the pad050 step does not get the build\'s '
+                           '--allow-missing-frames 2: %r' % (argv,))
+        fr = ((man.get('framings') or {}).get('pad050') or {})
+        if fr.get('sha256') != bd.sha256(os.path.join(
+                man['out'], 'pad050', 'manifest.json')) or \
+                fr.get('frac') != 0.5:
+            bad.append('the bundle manifest does not record the pad050 step '
+                       'with its manifest\'s digest: %r' % (fr,))
+        if 'vit_framing' not in [s['name'] for s in man.get('steps') or []]:
+            bad.append('the pad050 step is not in the manifest\'s steps')
+        sr = dict(calls).get('size_reference') or []
+        if '--detect-root' not in sr or \
+                sr[sr.index('--detect-root') + 1] != live:
+            bad.append('the size reference ran on %r, not the live store'
+                       % (sr,))
+        if (man.get('size_ref') or {}).get('root') != live:
+            bad.append('the manifest does not record the size reference '
+                       'store: %r' % (man.get('size_ref'),))
+        calls[:] = []
+        man = _quiet(bd.build, 'dogbin',
+                     detect_root=os.path.join(tmp, 'gen1'),
+                     ls_export_path=export)
+        if 'vit_framing' in [n for n, _a in calls] or man.get('framings'):
+            bad.append('a dog-bin build cut the leash ViT framing')
+    except SystemExit as e:
+        bad.append('the stubbed build refused: %s' % (e,))
+    finally:
+        (bd.Runner.run, bd.git_head, bd.D, bd._cfg) = saved[:4]
+        if saved[4] is None:
+            os.environ.pop('TRAINING_ROOT', None)
+        else:
+            os.environ['TRAINING_ROOT'] = saved[4]
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+# the promoted model's dataset, and the pad050 crops it was trained on --
+# names under the training root, not paths
+PROMOTED_LEASH = 'leash_20261115_bbf19d'
+PROMOTED_PAD050 = os.path.join('leash90', 'framings', 'pad050')
+
+
+def check_pad050_real_frames(bd):
+    """On a handful of the promoted dataset's own rows and real frames: the
+    cut is byte-for-byte the pad050 crop the promoted ViT was trained on.
+    Read only; SKIP when the training root or the drives are not here."""
+    try:
+        root = bd.training_root()
+    except SystemExit:
+        print('SKIP pad050 on real frames: no training root')
+        return []
+    ds = os.path.join(root, PROMOTED_LEASH)
+    ref = os.path.join(root, PROMOTED_PAD050)
+    if not (os.path.isfile(os.path.join(ds, 'crops.jsonl'))
+            and os.path.isdir(ref)):
+        print('SKIP pad050 on real frames: %s or %s not on the training root'
+              % (PROMOTED_LEASH, PROMOTED_PAD050))
+        return []
+    rows = sorted(bd._read_jsonl(os.path.join(ds, 'crops.jsonl')),
+                  key=lambda r: r['uid'])
+    pick, tried = [], 0
+    for r in rows[::97]:
+        if len(pick) >= 4 or tried >= 16:
+            break
+        tried += 1
+        if os.path.isfile(r['frame']['path']) and os.path.isfile(
+                os.path.join(ref, r['split'], r['label'], r['uid'])):
+            pick.append(r)
+    if len(pick) < 2:
+        print('SKIP pad050 on real frames: the frames\' drives are not '
+              'mounted')
+        return []
+    bad = []
+    tmp = tempfile.mkdtemp(prefix='adv_bd_pad050real_')
+    try:
+        out = os.path.join(tmp, PROMOTED_LEASH)
+        os.makedirs(os.path.join(out, 'bundle'))
+        with open(os.path.join(out, 'crops.jsonl'), 'w') as fh:
+            for r in pick:
+                fh.write(json.dumps(r) + '\n')
+                d = os.path.join(out, r['split'], r['label'])
+                os.makedirs(d, exist_ok=True)
+                shutil.copy2(os.path.join(ds, r['split'], r['label'],
+                                          r['uid']), d)
+        shutil.copy2(os.path.join(ds, 'reserves.json'), out)
+        with open(os.path.join(out, 'bundle', 'manifest.json'), 'w') as fh:
+            json.dump({'family': 'leash'}, fh)
+        doc = _quiet(bd.add_framing, out, 'pad050', workers=2)
+        for r in pick:
+            rel = os.path.join(r['split'], r['label'], r['uid'])
+            if bd.sha256(os.path.join(out, 'pad050', rel)) != bd.sha256(
+                    os.path.join(ref, rel)):
+                bad.append('%s differs from the crop the promoted ViT was '
+                           'trained on' % (rel,))
+        if (doc.get('parity') or {}).get('sha_equal_q95') != len(pick):
+            bad.append('the real production crops did not re-cut byte for '
+                       'byte: %r' % (doc.get('parity'),))
+    except SystemExit as e:
+        bad.append('the real-frame cut refused: %s' % (e,))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return bad
+
+
+FRAMING_CHECKS = (check_pad050_cut, check_pad050_never_reserved,
+                  check_pad050_reserves_on_record,
+                  check_pad050_parity_bites, check_pad050_refusals,
+                  check_size_ref_default, check_build_cuts_framing,
+                  check_pad050_real_frames)
+
+
+def framing_mutants(bd):
+    return [
+        ('pad100 instead of pad050',
+         _mutant(bd, bd._framing_frame, 'lv.rect_pad(box, w, h, frac)',
+                 'lv.rect_pad(box, w, h, 1.0)', check_pad050_cut)),
+        ('JPEG q75 instead of q95',
+         _mutant(bd, bd._framing_frame, "quality=q)", "quality=75)",
+                 check_pad050_cut)),
+        ('test rows are cut too',
+         _mutant(bd, bd.framing_rows, 'if split not in FRAMING_SPLITS:',
+                 'if False:', check_pad050_cut)),
+        ('a reserved row is cut',
+         _mutant(bd, bd.framing_rows, '    if leaked:\n', '    if False:\n',
+                 check_pad050_never_reserved)),
+        ('no reserves.json read as nothing reserved again',
+         _mutant(bd, bd.framing_reserves,
+                 '        if no_reserve:\n            return set(), set(), (',
+                 '        if True:\n            return set(), set(), (',
+                 check_pad050_reserves_on_record)),
+        ('the frozen files not checked, reserves.json trusted',
+         _mutant(bd, bd.framing_reserves,
+                 "        for p in family_reserves('leash'):",
+                 '        for p in ():', check_pad050_reserves_on_record)),
+        ('C1 the build\'s --allow-missing-frames not passed to the cut',
+         _mutant(bd, bd.build,
+                 "'--workers', str(int(workers)),\n"
+                 "                         '--allow-missing-frames',\n"
+                 "                         str(int(allow_missing_frames))]",
+                 "'--workers', str(int(workers))]",
+                 check_build_cuts_framing)),
+        ('the parity check always passes',
+         _mutant(bd, bd.production_parity,
+                 "res['ok'] = bool(res['size_within_tol'] and pixels_ok)",
+                 "res['ok'] = True", check_pad050_parity_bites)),
+        ('the parity check compares sizes only',
+         _mutant(bd, bd.production_parity,
+                 "pixels_ok = bool(sh) and res['mad0'] <= min(sh)",
+                 'pixels_ok = True', check_pad050_parity_bites)),
+        ('an existing pad050/ is cut over',
+         _mutant(bd, bd.add_framing,
+                 'if os.path.exists(dest) and not force:', 'if False:',
+                 check_pad050_refusals)),
+        ('missing frames are dropped silently',
+         _mutant(bd, bd.add_framing,
+                 'if len(skipped) > int(allow_missing_frames or 0):',
+                 'if False:', check_pad050_refusals)),
+        ('the size reference defaults to the ledgers\' store',
+         _mutant(bd, bd.size_ref_choice, 'live, why = live_detect_root()',
+                 "live, why = None, 'reverted'", check_size_ref_default)),
+        ('the size reference defaults to the ledgers\' store, via build',
+         _mutant(bd, bd.size_ref_choice, 'live, why = live_detect_root()',
+                 "live, why = None, 'reverted'", check_build_cuts_framing)),
+        ('a leash build does not cut pad050',
+         _mutant(bd, bd.build,
+                 "            if family == 'leash':\n"
+                 "                # THE PROMOTED LEASH MODEL'S OWN PIXELS",
+                 "            if False:\n"
+                 "                # THE PROMOTED LEASH MODEL'S OWN PIXELS",
+                 check_build_cuts_framing)),
+    ]
+
+
+def framing_checks(bad, bd):
+    for fn in FRAMING_CHECKS:
+        try:
+            got = fn(bd)
+        except Exception as e:            # noqa: BLE001 - report, not die
+            got = ['threw %s: %s' % (type(e).__name__, e)]
+        print(('ok   ' if not got else 'FAIL ') + fn.__name__ +
+              ''.join('\n       ' + g for g in got))
+        bad += ['%s: %s' % (fn.__name__, g) for g in got]
+    for name, fn in framing_mutants(bd):
+        try:
+            got = fn()
+        except Exception as e:            # noqa: BLE001
+            got = ['threw %s: %s' % (type(e).__name__, e)]
+        print(('ok   ' if got else 'FAIL ') + 'MUTANT ' + name +
+              ('' if got else '  (the check still passes with the wrong '
+               'behaviour put back -- it proves nothing)'))
+        if not got:
+            bad.append('MUTANT %s survived' % (name,))
+
+
 def main():
     try:
         import build_dataset as bd
@@ -1283,6 +1958,7 @@ def main():
                      (wanted_checks, (bd,)),
                      (stop_checks, (bd,)),
                      (remove_checks, (bd,)),
+                     (framing_checks, (bd,)),
                      (cli_checks, ())):
         try:
             fn(bad, *args)

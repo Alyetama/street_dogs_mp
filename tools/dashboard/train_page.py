@@ -95,6 +95,125 @@ def service_state(ttl=120.0):
 # left. Presented that way because it is the order somebody retrains them in.
 ORDER = ('dogdet', 'dogbin', 'leash')
 
+# The registry of promoted models. Read here for one thing only: which
+# dataset the promoted model of each family was trained on, so the dataset
+# picker can start on it instead of on whatever was built last.
+BEST_MODELS = os.path.join(REPO, 'data', 'best_models.json')
+
+# The words a ViT run is refused a resume with, when train_model has none of
+# its own to offer (its resume_refusal() is preferred: the launcher is the
+# thing that cannot resume it, so its words are the ones to show).
+VIT_NO_RESUME = ('ViT runs cannot be resumed -- start a new run. The ViT '
+                 'trainer writes no per-epoch checkpoint to continue from.')
+
+
+def _tm():
+    """train_model, imported when first needed and never at page load: it is
+    the launcher, and a page that cannot import it must still draw."""
+    try:
+        import train_model as tm
+        return tm
+    except Exception:                     # noqa: BLE001 - a page, not a tool
+        return None
+
+
+def promoted(family):
+    """The promoted model's registry entry for this family, or None.
+
+    THE DATASET PICKER STARTS ON THE PROMOTED MODEL'S DATASET. The newest
+    build is the default only when the registry names none: a retrain of the
+    promoted model is the common case, and starting it on a dataset built five
+    minutes ago for some experiment is how a recipe gets replayed on the wrong
+    data without anybody noticing. Only what the page draws is returned --
+    never the whole entry, whose notes run to paragraphs.
+    """
+    tm = _tm()
+    try:
+        project = tm.PROJECTS[family]['project']
+        with open(BEST_MODELS) as fh:
+            best = json.load(fh)['projects'][project]['best']
+    except (AttributeError, KeyError, TypeError, OSError, ValueError):
+        return None
+    if not isinstance(best, dict):
+        return None
+    out = {k: best.get(k) for k in ('run', 'dataset', 'weights', 'trainer',
+                                    'vit_model')}
+    for k, v in list(out.items()):
+        if not isinstance(v, str) or not v:
+            out[k] = None
+    return out if any(out.values()) else None
+
+
+def _run_roots(family):
+    """Every directory a run of this family can live in, with its trainer.
+
+    TWO TRAINERS, TWO ROOTS. A YOLO run lives where ultralytics puts it,
+    runs/<task>/<project>/; the leash ViT trainer writes runs/vit/<project>/,
+    because what it leaves behind is not an ultralytics run (no weights/, no
+    last.pt) and nothing that walks the YOLO root should mistake it for one.
+    A job only records the run's NAME, so the page looks in both. Both roots
+    are spelled from the training root here as well as asked of train_model,
+    so a launcher whose runs_root() answers with either one -- the leash
+    family's follows its promoted trainer -- still leaves the other findable.
+    """
+    tm = _tm()
+    if tm is None:
+        return []
+    out = []
+    try:
+        spec = tm.PROJECTS[family]
+        base = os.path.join(bd.training_root(), 'runs')
+        yolo = os.path.join(base, spec['task'], spec['project'])
+        vit = os.path.join(base, 'vit', spec['project'])
+    except Exception:                     # noqa: BLE001 - a page, not a tool
+        return out
+    # The launcher's own answer first, when it has one. SystemExit too:
+    # train_model refuses a best_models.json that will not parse that way
+    # (runs_root asks it which trainer leash has), and the page still finds
+    # the runs in the two roots it can spell without it.
+    try:
+        first = [tm.runs_root(family)]
+    except (Exception, SystemExit):       # noqa: BLE001 - a page, not a tool
+        first = []
+    for root in first + [yolo, vit]:
+        if root and root not in [r for r, _ in out]:
+            out.append((root, 'vit' if os.path.normpath(root) ==
+                        os.path.normpath(vit) else 'yolo'))
+    return out
+
+
+def _find_run(family, name):
+    """(path, trainer) of the run a job named, or (None, None)."""
+    if not family or not name or os.sep in str(name) or \
+            str(name).startswith('.'):
+        return None, None
+    for root, trainer in _run_roots(family):
+        path = os.path.join(root, str(name))
+        if os.path.isdir(path):
+            return path, trainer
+    return None, None
+
+
+def resume_refusal(family, name):
+    """Why this run cannot be resumed when the reason is its TRAINER, or None.
+
+    Asked by the dashboard's resume route before anything else: the generic
+    refusal there says the run "has no weights/last.pt", which is true of a
+    ViT run and explains nothing -- it never writes one, by design. Decided
+    by where the run is (the same lookup the job row uses, so the button and
+    the route cannot disagree), and worded by the launcher's own
+    resume_refusal() when it has one.
+    """
+    path, trainer = _find_run(family, name)
+    if trainer != 'vit':
+        return None
+    msg = None
+    try:
+        msg = _tm().resume_refusal(family, name)
+    except Exception:                     # noqa: BLE001 - an older launcher
+        msg = None
+    return msg if isinstance(msg, str) and msg else VIT_NO_RESUME
+
 
 def overview(family=None):
     """Everything the page draws, in one answer.
@@ -162,7 +281,8 @@ def overview(family=None):
                 break
         fams.append({'key': key, 'title': spec['title'], 'what': spec['what'],
                      'kind': spec['kind'], 'base': spec['base'],
-                     'stores': stores, 'label_studio': seen})
+                     'stores': stores, 'label_studio': seen,
+                     'promoted': promoted(key)})
     return {
         'families': fams,
         'datasets': bd.catalogue(family),
@@ -184,16 +304,12 @@ def _run_state(family, name):
     """
     if not family or not name:
         return None
-    try:
-        import train_model as tm
-        root = tm.runs_root(family)
-    except Exception:                     # noqa: BLE001 - a page, not a tool
-        return None
-    path = os.path.join(root, str(name))
-    if not os.path.isdir(path):
+    path, trainer = _find_run(family, name)
+    if not path:
         return None
     out = {'name': str(name), 'path': path, 'metrics': None, 'error': None,
-           'epochs': None, 'weights': None, 'resumed': False}
+           'epochs': None, 'weights': None, 'resumed': False,
+           'trainer': trainer}
     # The run's own record, and then whatever a resume wrote after it: the
     # first manifest still holds the error that interrupted the run, and a
     # resume that then succeeded left its outcome in resume.json. Reading only
@@ -213,14 +329,21 @@ def _run_state(family, name):
             out['resumed'] = True
     # The run's own epoch budget, off its args.yaml -- what turns "79
     # epochs so far" into a bar. Parsed flat, the way train_model reads it.
+    # A ViT run's `epochs` is the length of its SCHEDULE, not of the run:
+    # the recipe shapes a 12-epoch cosine and stops at `stop_at` (4), so a
+    # bar against 12 would sit at a third when the run is finished.
+    stop_at = None
     try:
         with open(os.path.join(path, 'args.yaml')) as fh:
             for line in fh:
                 if line.startswith('epochs:'):
-                    out['total_epochs'] = int(line.split(':', 1)[1])
-                    break
+                    out['total_epochs'] = int(float(line.split(':', 1)[1]))
+                elif line.startswith('stop_at:'):
+                    stop_at = int(float(line.split(':', 1)[1]))
     except (OSError, ValueError):
         pass
+    if stop_at and stop_at > 0:
+        out['total_epochs'] = min(stop_at, out.get('total_epochs') or stop_at)
     csv = os.path.join(path, 'results.csv')
     if os.path.isfile(csv):
         try:
@@ -241,14 +364,21 @@ def _run_state(family, name):
                 out['metrics'] = got or None
         except OSError:
             pass
-    try:
-        import train_model as tm2
-        out['resumable'] = bool(tm2.resumable(family, name))
-    except Exception:                     # noqa: BLE001
+    # A ViT run is never offered a resume, whatever its directory holds: the
+    # trainer cannot continue one, and the button would only buy a refusal.
+    if trainer == 'vit':
         out['resumable'] = False
+    else:
+        try:
+            out['resumable'] = bool(_tm().resumable(family, name))
+        except Exception:                 # noqa: BLE001
+            out['resumable'] = False
     best = os.path.join(path, 'weights', 'best.pt')
     last = os.path.join(path, 'weights', 'last.pt')
-    for cand in (best, last):
+    # what the ViT trainer saves: the trained blocks and the head, which
+    # leash_vit.load() puts back on the frozen DINOv3 base
+    vit = os.path.join(path, 'trainable.pt')
+    for cand in ((vit,) if trainer == 'vit' else (best, last)):
         if os.path.isfile(cand):
             out['weights'] = cand
             break
@@ -490,6 +620,9 @@ option.dead{color:var(--dim)}
 .wpills button:hover{color:var(--tx);border-color:rgba(130,140,150,.35)}
 .wpills button.on{color:var(--acc);border-color:rgba(232,166,69,.45);
   background:rgba(232,166,69,.06)}
+/* a ViT run's one possible start, said rather than offered */
+.wpills .wstart{font-family:var(--num);font-size:11.5px;color:var(--mut);
+  cursor:help}
 @media(prefers-reduced-motion:reduce){.bar i,.hero .hbar i{transition:none}}
 </style></head><body><div class="wrap">
 <header>
@@ -551,9 +684,12 @@ option.dead{color:var(--dim)}
        to start from. Sizes of the family's own base model, because a run's
        weights decide its speed and its ceiling, and "make the next one an m"
        should not require knowing the file naming scheme. "inherited" keeps
-       whatever the recipe used. Its own row: sharing the header put the
-       pills and a long "inherited from" name in one flex line, and the x
-       pill rendered clipped off the panel's edge. -->
+       whatever the recipe used -- for the detector that is the promoted
+       checkpoint, and the pill says so. A ViT form has no sizes: the row
+       names the DINOv3 base it always starts from instead. Its own row:
+       sharing the header put the pills and a long "inherited from" name in
+       one flex line, and the x pill rendered clipped off the panel's
+       edge. -->
   <div class="wrow"><span class="wpills" id="wsel"></span></div>
   <div class="params" id="params"></div>
   <button class="pmore" id="pmore" type="button">show every parameter</button>
@@ -561,7 +697,8 @@ option.dead{color:var(--dim)}
        curated list is the ones that get changed. The rest are reachable
        rather than absent: one per line, checked against ultralytics itself
        before the run starts, the same as every other parameter. -->
-  <details class="pextra"><summary>anything else from the ultralytics
+  <details class="pextra" id="pextraw"><summary>anything else from the
+    ultralytics
     <a href="https://docs.ultralytics.com/usage/cfg/" target="_blank"
        rel="noopener">cfg docs</a></summary>
     <textarea id="pextra" rows="3" spellcheck="false"
@@ -569,7 +706,8 @@ option.dead{color:var(--dim)}
   </details>
   <div class="row" style="margin-top:13px">
     <button class="btn go" id="train" type="button">Start training</button>
-    <button class="btn" id="preset" type="button">reset to the last run</button>
+    <button class="btn" id="preset" type="button">reset to the inherited
+      recipe</button>
     <span class="ssub" id="trainsub"></span>
   </div>
 </div>
@@ -664,10 +802,14 @@ function paintBuild(){
 }
 
 /* ── step 2 ── */
+/* The dataset the promoted model of this family was trained on, when the
+   registry names one (data/best_models.json). */
+function promotedDs(){var f=famOf();
+  return (f&&f.promoted&&f.promoted.dataset)||''}
 function paintDatasets(){
   var sel=$('dataset'), rows=STATE.datasets.filter(function(d){
     return d.family===FAM});
-  var keep=sel.value;
+  var keep=sel.value, prom=promotedDs();
   sel.innerHTML=rows.length?rows.map(function(d){
     var c=d.counts, size=c?(n(c.total)+' images'):'no record';
     if(d.unfinished)
@@ -675,7 +817,8 @@ function paintDatasets(){
         ' — unfinished build, safe to delete</option>';
     return '<option value="'+esc(d.id)+'">'+esc(d.id)+' — '+when(d.built_at_iso)+
       ' · '+esc(size)+(d.bundle?(d.label_studio?'':' · no hand-drawn boxes')
-                              :' · built before bundles')+'</option>';
+                              :' · built before bundles')+
+      (d.id===prom?' (promoted model\'s dataset)':'')+'</option>';
   }).join(''):'<option value="">nothing built for this model yet</option>';
   if(keep&&rows.some(function(d){return d.id===keep}))sel.value=keep;
   /* Nothing is auto-selected onto an unfinished build -- step 4 would post a
@@ -683,7 +826,12 @@ function paintDatasets(){
      stands, including an unfinished one they are about to delete: snapping it
      away on the next poll put the delete button out of reach of the only
      thing the page labels safe to delete. */
+  /* THE PROMOTED MODEL'S DATASET IS THE DEFAULT, when the registry names one
+     and it is still on disk: retraining the promoted model is the common
+     case, and starting that on whatever was built last replays its recipe on
+     somebody's experiment. The newest finished build otherwise, as before. */
   var pick=null; rows.forEach(function(d){if(!pick&&!d.unfinished)pick=d.id});
+  rows.forEach(function(d){if(prom&&d.id===prom&&!d.unfinished)pick=d.id});
   if(!sel.value||!rows.some(function(d){return d.id===sel.value}))
     sel.value=(keep&&rows.some(function(d){return d.id===keep}))?keep:(pick||'');
   $('dssub').textContent=rows.length?(rows.length+' available'):'';
@@ -735,6 +883,20 @@ var GROUPS=[
                    'close_mosaic']],
   ['augmentation',['hsv_h','hsv_s','hsv_v','degrees','translate','scale',
                    'fliplr','flipud','mosaic','mixup','erasing']]];
+/* The ViT recipe's own fields, grouped the same way. Its keys are not
+   ultralytics', so the groups above would have filed every one of them
+   under "other". */
+var VIT_GROUPS=[
+  ['schedule',['epochs','stop_at','warmup_epochs','lr_head','lr_backbone',
+               'layer_decay','wd','clip']],
+  ['model',['unfreeze','head_dropout','res','framing']],
+  ['data & batch',['batch','seed']]];
+/* Which trainer the form is for, as train_model --show-defaults says: 'yolo'
+   for an ultralytics run, 'vit' for the leash DINOv3 fine-tune. Everything
+   YOLO-shaped on this step -- the size pills, the ultralytics cfg box, the
+   word "ultralytics" in the legend -- is hidden for a ViT form, because the
+   ViT trainer takes none of it. */
+var TRAINER='yolo', PARAMS={};
 /* Sizes of the family's own base architecture. The names are the whole
    contract -- the server refuses anything shaped differently. */
 var WSEL='';                 /* '' = inherited; else a weights filename */
@@ -747,12 +909,46 @@ function sizeNames(){
     : ['yolo26n-cls.pt','yolo26s-cls.pt','yolo26m-cls.pt','yolo26l-cls.pt',
        'yolo26x-cls.pt'];
 }
+/* The starting point a ViT fine-tune names instead of a size: it always
+   starts from the DINOv3 base in the local model cache and trains the last
+   `unfreeze` blocks, and the launcher refuses --weights for it. */
+function vitStart(){
+  var k=4; FIELDS.forEach(function(f){
+    if(f.key==='unfreeze'&&+f.value>0)k=+f.value});
+  return 'DINOv3 ViT-L/16 (fine-tune of the last '+k+' blocks)';
+}
+/* Whether the default start is the promoted model's own checkpoint (the
+   detector fine-tunes from it) rather than a bare architecture name. */
+function isPromotedStart(w){
+  var f=famOf(), p=f&&f.promoted&&f.promoted.weights;
+  if(!w||!p)return false;
+  return String(w).split('/').pop()===String(p).split('/').pop();
+}
 function paintSizes(inherited){
   WSEL='';
+  if(TRAINER==='vit'){
+    $('wsel').innerHTML='<span class="wlab">starting point</span>'+
+      '<span class="wstart" title="the frozen DINOv3 base from the local '+
+      'model cache; a ViT run takes no starting-weights choice">'+
+      esc(vitStart())+'</span>';
+    return;
+  }
   var short=String(inherited||'?').split('/').pop();
+  /* THE TOOLTIP NAMES THE REAL START. The detector fine-tunes from the
+     promoted checkpoint, and a tooltip saying "whatever the recipe used:
+     yolo26x.pt" told the operator the run would start from COCO. The
+     launcher says which kind of start it is (weights_source) and why
+     (weights_from, which also carries "is not on this machine" when it fell
+     back); a launcher that says neither is matched on the file name. */
+  var src=PARAMS.weights_source, from=PARAMS.weights_from;
+  var prom=src?src==='promoted':isPromotedStart(inherited);
   $('wsel').innerHTML='<span class="wlab">weights</span>'+
-    '<button type="button" data-w="" class="on" title="whatever the recipe '+
-    'used: '+esc(short)+'">inherited</button>'+
+    '<button type="button" data-w="" class="on" title="'+
+    (prom?'the promoted detector: '+esc(inherited)+' -- the run fine-tunes '+
+          'from it'
+         :'whatever the recipe used: '+esc(short)+
+          (from?' -- '+esc(from):''))+'">'+
+    (prom?'promoted':'inherited')+'</button>'+
     sizeNames().map(function(w){
       var sz=w.replace('-cls','').replace('.pt','').replace(/^yolo\d+/,'');
       return '<button type="button" data-w="'+w+'" title="'+w+'">'+sz+
@@ -762,15 +958,24 @@ function loadParams(){
   $('params').innerHTML='<span class="empty">reading what the last run used…</span>';
   api('/api/train/params?family='+encodeURIComponent(FAM)).then(function(j){
     FIELDS=j.fields||[]; OPEN={}; EDITS={};
+    PARAMS=j; TRAINER=j.trainer==='vit'?'vit':'yolo';
+    /* which engine, and why this run is the source: the promoted run, or
+       the best-scoring one when no promoted run could be found */
+    var eng=TRAINER==='vit'?'DINOv3 ViT recipe':'ultralytics '+j.ultralytics;
+    var why=j.inherited_why?' ('+j.inherited_why+')':'';
     $('psub').textContent=j.inherited_from
-      ? 'inherited from '+j.inherited_from.split('/').slice(-2)[0]+
-        ' · ultralytics '+j.ultralytics
-      : 'ultralytics '+j.ultralytics+' defaults';
+      ? 'inherited from '+j.inherited_from.split('/').slice(-2)[0]+why+
+        ' · '+eng
+      : eng+' defaults';
     $('psub').title=$('psub').textContent;
+    $('pextraw').hidden=TRAINER==='vit';
     paintSizes(j.weights);
     paintParams();
   }).catch(function(e){
-    FIELDS=[];
+    /* nothing of the previous model's form survives a failed load: its
+       trainer, its recipe or a size pill picked on it would otherwise be
+       sent with this model's Train click */
+    FIELDS=[]; PARAMS={}; TRAINER='yolo'; WSEL='';
     $('params').innerHTML='<span class="empty">could not read the '+
       'parameters: '+esc(e.message)+'</span>';
   });
@@ -787,7 +992,8 @@ function legend(){
   return '<span class="plegend" style="grid-column:1/-1">'+
     '<span><i style="background:var(--green)"></i>inherited recipe</span>'+
     '<span><i style="background:var(--acc)"></i>edited now</span>'+
-    '<span><i style="background:var(--dim)"></i>ultralytics default</span>'+
+    '<span><i style="background:var(--dim)"></i>'+
+      (TRAINER==='vit'?'trainer default':'ultralytics default')+'</span>'+
     '</span>';
 }
 function fieldHtml(f){
@@ -829,7 +1035,7 @@ function paintParams(){
   }
   var byKey={}; FIELDS.forEach(function(f){byKey[f.key]=f});
   var out=[], seen={};
-  GROUPS.forEach(function(g){
+  (TRAINER==='vit'?VIT_GROUPS:GROUPS).forEach(function(g){
     var fs=g[1].filter(function(k){return k in byKey});
     if(!fs.length)return;
     out.push('<span class="pgrp">'+esc(g[0])+'</span>');
@@ -847,6 +1053,9 @@ function overrides(){
   harvest();
   var out={};
   Object.keys(EDITS).forEach(function(k){out[k]=EDITS[k]});
+  /* a ViT form has no ultralytics box: what was typed there for a YOLO
+     model must not ride along to a trainer that takes none of it */
+  if(TRAINER==='vit')return out;
   /* the escape hatch, last so it wins: somebody who typed a key meant it.
      Nothing is validated here -- train_model checks every key against
      ultralytics' own table, in the environment that has ultralytics, and a
@@ -865,10 +1074,16 @@ function overrides(){
    classifier on top-1, and reporting six ultralytics keys instead would be
    the same as reporting none. */
 var SCORE={detect:['metrics/mAP50-95(B)','metrics/mAP50(B)'],
-           classify:['metrics/accuracy_top1']};
+           classify:['metrics/accuracy_top1'],
+           /* the ViT trainer reports balanced accuracy and AUC on val when
+              it holds val out, and only its training loss on a final fit
+              (train+val merged, the recipe) -- there is no val to score */
+           vit:['val_ba','val_balanced_accuracy','balanced_accuracy','ba',
+                'val_auc','auc','train_loss']};
 function score(run,family){
   var m=run&&run.metrics; if(!m)return null;
-  var keys=SCORE[family==='dogdet'?'detect':'classify'];
+  var keys=SCORE[run.trainer==='vit'?'vit'
+                 :family==='dogdet'?'detect':'classify'];
   for(var i=0;i<keys.length;i++)
     if(typeof m[keys[i]]==='number')
       return keys[i].replace('metrics/','').replace('(B)','')+' '+
@@ -914,8 +1129,16 @@ function heroHtml(j){
     (pct!=null?'<div class="hbar"><i style="width:'+pct+'%"></i></div>':'')+
     '<div class="htop">'+
       (m.dataset?'<span class="chip">'+esc(m.dataset)+'</span>':'')+
-      '<span class="chip">'+esc(m.weights||'inherited weights')+'</span>'+
-      '<span class="chip ok">Comet · '+esc(m.family||'')+'</span>'+
+      /* no size picked is the family's default start, which for the
+         detector is the promoted detector's own checkpoint */
+      '<span class="chip">'+esc(r.trainer==='vit'?'DINOv3 ViT-L/16'
+                                 :(m.weights||(m.family==='dogdet'
+                                   ?'promoted detector':'inherited weights')))+
+        '</span>'+
+      /* the ViT trainer logs to its own log.txt and summary.json, not to
+         Comet, and a chip saying otherwise sends somebody looking for it */
+      (r.trainer==='vit'?''
+        :'<span class="chip ok">Comet · '+esc(m.family||'')+'</span>')+
       /* The one fact about a live run that decides whether the operator can
          touch the service while it trains. */
       (j.detached
@@ -970,7 +1193,11 @@ function paintJobs(){
           (OPEN[j.id]?'hide log':'log')+'</button>'+
         /* a run that finished has nothing to continue: ultralytics answers
            resume with "nothing to resume", after a job record was made */
-        (!run&&j.run&&j.run.resumable&&j.state!=='done'
+        /* ...and never on a ViT run, which writes no checkpoint to
+           continue from: the route refuses it, so the button would only
+           buy a refusal */
+        (!run&&j.run&&j.run.resumable&&j.run.trainer!=='vit'&&
+         j.state!=='done'
           ? '<button class="btn" data-resume="'+esc(j.id)+
             '" title="continue from weights/last.pt, with the arguments this '+
             'run recorded">resume</button>':'')+
@@ -1132,11 +1359,14 @@ $('train').addEventListener('click',function(){
   var over=overrides();
   var lines=Object.keys(over).sort().map(function(k){return k+'='+over[k]});
   if(!window.confirm('Train '+(famOf()||{}).title+' on '+ds+
-     (WSEL?'\nstarting from '+WSEL:'')+
+     (WSEL?'\nstarting from '+WSEL:(TRAINER==='vit'?'\nstarting from '+
+      vitStart():''))+
      (lines.length?'\nwith '+lines.join(', '):'\nwith the inherited parameters')+
      '?\n\nIt runs in the background on the GPU.'))return;
   $('train').disabled=true;
-  var body={family:FAM,dataset:ds,params:over};
+  /* the trainer this form was drawn for: the server refuses a form drawn
+     for another one (a tab open across the leash model's move to the ViT) */
+  var body={family:FAM,dataset:ds,params:over,trainer:TRAINER};
   if(WSEL)body.weights=WSEL;
   api('/api/train/start',body)
     .then(function(j){say('say','training — '+j.job.id,8000);return refresh()})

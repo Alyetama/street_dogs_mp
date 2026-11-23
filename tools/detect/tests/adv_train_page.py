@@ -287,6 +287,7 @@ def _overrides_checks(bad, html):
 'use strict';
 var FIELDS = [{key: 'epochs', value: '100'}, {key: 'imgsz', value: '640'}];
 var EDITS = {};                 // the page's own store of what was typed
+var TRAINER = 'yolo';           // an ultralytics form: the cfg box counts
 var TYPED = ['device=0', 'save_period=10', '', 'not a parameter line',
              'lr0: 0.002', '=orphan value'].join(String.fromCharCode(10));
 global.document = {};
@@ -1207,6 +1208,822 @@ def argv_checks(bad, d):
     shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ── the recipes of the promoted models, as the form draws them ──────────────
+# train_model --show-defaults says which trainer a family's form is for
+# ("trainer": "vit" | "yolo") and why its recipe came from where it did
+# ("inherited_why"). Everything below drives the page with FAKE answers in
+# that shape: the page is graded on what it does with the contract, not on
+# what today's training root happens to hold.
+
+VIT_FORM = {
+    'family': 'leash', 'trainer': 'vit', 'ultralytics': None,
+    'inherited_from': 'leash-models/leash_dinov3_pad050_20261117/'
+                      'summary.json',
+    'inherited_why': 'promoted run', 'weights': None,
+    'fields': [
+        {'key': 'epochs', 'value': 12, 'default': 12, 'type': 'int',
+         'from': 'the promoted run', 'why': 'schedule length'},
+        {'key': 'stop_at', 'value': 4, 'default': 4, 'type': 'int',
+         'from': 'the promoted run', 'why': 'stop after'},
+        {'key': 'unfreeze', 'value': 4, 'default': 4, 'type': 'int',
+         'from': 'the promoted run', 'why': 'trained blocks'},
+        {'key': 'lr_head', 'value': 0.001, 'default': 0.001,
+         'type': 'float', 'from': 'the promoted run', 'why': 'head lr'}]}
+DET_FORM = {
+    'family': 'dogdet', 'trainer': 'yolo', 'ultralytics': '8.4.115',
+    'inherited_from': 'runs/detect/dogdetection/'
+                      'dogdet_20261104_77b733_20261104-1708/args.yaml',
+    'inherited_why': 'promoted run',
+    'weights': 'data/engines/yolo26x_dogdet_20261104.pt',
+    'weights_source': 'promoted',
+    'weights_from': "the promoted model's checkpoint",
+    'fields': [{'key': 'epochs', 'value': 25, 'default': 100, 'type': 'int',
+                'from': 'the promoted run', 'why': 'passes'}]}
+# the same detector form when the promoted checkpoint is not on the machine:
+# the launcher falls back to the base weights and says so
+DET_FALLBACK = dict(DET_FORM, weights='yolo26x.pt', weights_source='base',
+                    weights_from='the promoted checkpoint data/engines/'
+                                 'yolo26x_dogdet_20261104.pt is not on this '
+                                 "machine, so the family's base weights")
+BIN_FORM = {
+    'family': 'dogbin', 'trainer': 'yolo', 'ultralytics': '8.4.115',
+    'inherited_from': 'runs/classify/dog-bin/r/args.yaml',
+    'inherited_why': 'best-scoring run (no promoted run found)',
+    'weights': 'yolo26x-cls.pt',
+    'fields': [{'key': 'epochs', 'value': 500, 'default': 100,
+                'type': 'int', 'from': 'the best run so far',
+                'why': 'passes'}]}
+FAMS = [
+    {'key': 'dogdet', 'title': 'Detector', 'what': '', 'kind': 'detect',
+     'base': 'b', 'stores': {},
+     'promoted': {'run': 'dogdet_20261104_77b733_20261104-1708',
+                  'weights': 'data/engines/yolo26x_dogdet_20261104.pt',
+                  'dataset': None}},
+    {'key': 'dogbin', 'title': 'Gate', 'what': '', 'kind': 'classify',
+     'base': 'b', 'stores': {},
+     'promoted': {'run': 'r', 'dataset': 'dogbin_prom',
+                  'weights': 'runs/classify/dog-bin/r/weights/best.pt'}},
+    {'key': 'leash', 'title': 'Leash', 'what': '', 'kind': 'classify',
+     'base': 'b', 'stores': {},
+     'promoted': {'run': 'leash_dinov3_pad050_20261117',
+                  'dataset': 'leash_prom', 'trainer': 'vit'}}]
+
+
+def _ds(id_, family, iso):
+    return {'id': id_, 'family': family, 'bundle': True, 'label_studio': 5,
+            'built_at_iso': iso,
+            'counts': {'total': 10, 'splits': {
+                'train': {'total': 10, 'share': 1.0, 'classes': {'a': 10}}}}}
+
+
+def _trainer_drive(html):
+    """FAIL lines from driving the page's script against fake answers."""
+    if shutil.which('node') is None:
+        return []
+    script = html[html.rindex('<script>') + 8:html.rindex('</script>')]
+    drive = r"""
+'use strict';
+var SEEN = {};
+function mkEl(id) { return SEEN[id] || (SEEN[id] = {value: '', textContent: '',
+  innerHTML: '', disabled: false, options: [], selectedIndex: 0, hidden: false,
+  className: '', title: '',
+  addEventListener: function (ev, fn) { (this._h = this._h || {})[ev] = fn },
+  querySelector: function () { return null },
+  querySelectorAll: function () { return [] },
+  getAttribute: function () { return null }, setAttribute: function () {} }); }
+global.window = {confirm: function () { return true },
+                 addEventListener: function () {},
+                 location: {reload: function () {}}};
+global.document = {getElementById: mkEl, addEventListener: function () {},
+  createElement: function () { return {textContent: '',
+    get innerHTML() { return String(this.textContent).replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;').replace(/>/g, '&gt;') }} },
+  querySelector: function () { return mkEl('q') },
+  querySelectorAll: function () { return [] }};
+var FORMS = __FORMS__, FAMS = __FAMS__;
+var ANSWER = null;                 // what the next fetch answers with
+var POSTED = [], PARAMS_DOWN = false;
+global.fetch = function (path, opt) {
+  if (opt && opt.body) POSTED.push({path: path, body: JSON.parse(opt.body)});
+  if (PARAMS_DOWN && (path || '').indexOf('/api/train/params') === 0)
+    return Promise.resolve({ok: false, status: 500,
+      json: function () { return Promise.resolve({error: 'down'}) }});
+  var m = /family=([a-z]+)/.exec(path || '');
+  var body = (path || '').indexOf('/api/train/params') === 0
+    ? FORMS[m && m[1]] : {families: FAMS, datasets: [], jobs: [], lanes: {}};
+  return Promise.resolve({ok: true, status: 200,
+    json: function () { return Promise.resolve(body) }}) };
+global.setTimeout = function () { return 0 };
+global.clearTimeout = function () {};
+global.setInterval = function () { return 0 };
+__SCRIPT__
+function settle() { return new Promise(function (r) { setImmediate(r) })
+  .then(function () { return new Promise(function (r) { setImmediate(r) }) })
+  .then(function () { return new Promise(function (r) { setImmediate(r) }) }) }
+var bad = [];
+STATE = {families: FAMS, datasets: [], jobs: [], lanes: {}};
+function form(fam) { FAM = fam; SEEN['pextra'] = undefined; loadParams();
+                     return settle() }
+settle().then(function () {
+  return form('leash');
+}).then(function () {
+  // A ViT FORM OFFERS NO YOLO SIZES. The leash model is a DINOv3 fine-tune;
+  // a yolo26x-cls pill there hands the next run a different network, and
+  // the launcher refuses --weights for the ViT trainer anyway.
+  var w = SEEN['wsel'].innerHTML;
+  if (w.indexOf('data-w') >= 0 || /yolo26/.test(w))
+    bad.push('the ViT form still offers YOLO size pills: ' + w.slice(0, 160));
+  if (w.indexOf('DINOv3 ViT-L/16 (fine-tune of the last 4 blocks)') < 0)
+    bad.push('the ViT form does not name the DINOv3 starting point: '
+             + w.slice(0, 160));
+  if (WSEL !== '')
+    bad.push('a ViT form would send starting weights '
+             + JSON.stringify(WSEL));
+  if (!SEEN['pextraw'].hidden)
+    bad.push('the ultralytics cfg box is still offered on a ViT form');
+  if ((SEEN['psub'].textContent || '').indexOf('promoted run') < 0)
+    bad.push('the form does not say why its recipe came from where it did: '
+             + JSON.stringify(SEEN['psub'].textContent));
+  if (/ultralytics/.test(SEEN['psub'].textContent || ''))
+    bad.push('a ViT form says it is an ultralytics recipe: '
+             + JSON.stringify(SEEN['psub'].textContent));
+  // ...and nothing typed into that box for a YOLO model rides along
+  SEEN['pextra'] = {value: 'device=0'};
+  SEEN['params'].querySelector = function () { return null };
+  var over = overrides();
+  if ('device' in over)
+    bad.push('a ViT run would be sent the hidden ultralytics box: '
+             + JSON.stringify(over));
+  SEEN['pextra'] = undefined;
+  // THE START REQUEST SAYS WHICH TRAINER ITS FORM WAS DRAWN FOR: the route
+  // refuses a form drawn for another one (a tab open across the move)
+  SEEN['dataset'].value = 'leash_prom';
+  STATE.datasets = [];
+  POSTED = [];
+  SEEN['train']._h.click();
+  var sent = POSTED.filter(function (p) {
+    return p.path === '/api/train/start' })[0];
+  if (!sent || sent.body.trainer !== 'vit')
+    bad.push('the leash start does not say its form is the ViT one: '
+             + JSON.stringify(sent && sent.body));
+  return form('dogdet');
+}).then(function () {
+  // a form that fails to load keeps nothing of the last one: a size pill
+  // picked on the detector, or its trainer, must not ride along with the
+  // next model's Train click
+  WSEL = 'yolo26x.pt';
+  PARAMS_DOWN = true;
+  return form('leash');
+}).then(function () {
+  PARAMS_DOWN = false;
+  if (WSEL !== '' || TRAINER !== 'yolo' || PARAMS.trainer)
+    bad.push('a failed form load kept the last form\'s state: WSEL '
+             + JSON.stringify(WSEL) + ', TRAINER ' + TRAINER);
+  return form('dogdet');
+}).then(function () {
+  // THE DETECTOR'S DEFAULT PILL NAMES THE REAL START: the promoted
+  // checkpoint it fine-tunes from, not "whatever the recipe used:
+  // yolo26x.pt".
+  var w = SEEN['wsel'].innerHTML;
+  if (w.indexOf('the promoted detector: data/engines/'
+                + 'yolo26x_dogdet_20261104.pt') < 0)
+    bad.push('the detector default pill does not name the promoted '
+             + 'checkpoint: ' + w.slice(0, 200));
+  if (w.indexOf('data-w="yolo26x.pt"') < 0)
+    bad.push('the detector lost its size pills: ' + w.slice(0, 160));
+  if (SEEN['pextraw'].hidden)
+    bad.push('the ultralytics cfg box is hidden on a YOLO form');
+  // ...and a fallback start is not dressed up as the promoted one
+  FORMS.dogdet = FORMS.dogdet_fallback;
+  return form('dogdet');
+}).then(function () {
+  var w = SEEN['wsel'].innerHTML;
+  if (w.indexOf('promoted detector') >= 0 || w.indexOf('>promoted<') >= 0)
+    bad.push('a detector that fell back to yolo26x.pt is labelled the '
+             + 'promoted detector: ' + w.slice(0, 200));
+  if (w.indexOf('is not on this machine') < 0)
+    bad.push('the fallback start does not say why: ' + w.slice(0, 260));
+  return form('dogbin');
+}).then(function () {
+  // a bare architecture name is not the promoted model, and is not called it
+  var w = SEEN['wsel'].innerHTML;
+  if (w.indexOf('promoted') >= 0)
+    bad.push('the gate pill calls yolo26x-cls.pt the promoted model: '
+             + w.slice(0, 200));
+  if (w.indexOf('whatever the recipe used: yolo26x-cls.pt') < 0)
+    bad.push('the gate pill does not say what it starts from: '
+             + w.slice(0, 200));
+  if ((SEEN['psub'].textContent || '').indexOf('best-scoring run') < 0)
+    bad.push('the fallback source is not said: '
+             + JSON.stringify(SEEN['psub'].textContent));
+  // THE PROMOTED MODEL'S DATASET IS THE DEFAULT, marked, over a newer build
+  FAM = 'leash';
+  STATE.datasets = [_ds('leash_new', '2026-11-21T10:00:00'),
+                    _ds('leash_prom', '2026-11-15T10:00:00')];
+  SEEN['dataset'].value = '';
+  paintDatasets();
+  if (SEEN['dataset'].value !== 'leash_prom')
+    bad.push('the dataset picker starts on ' + JSON.stringify(
+      SEEN['dataset'].value) + ', not on the promoted model\'s dataset');
+  if (SEEN['dataset'].innerHTML.indexOf(
+        'leash_prom — 2026-11-15 10:00 · 10 images (promoted model\'s '
+        + 'dataset)') < 0)
+    bad.push('the promoted model\'s dataset is not marked as such: '
+             + SEEN['dataset'].innerHTML.slice(0, 300));
+  // ...and a family whose registry names none keeps the newest
+  FAM = 'dogdet';
+  STATE.datasets = [_ds('det_new', '2026-11-21T10:00:00'),
+                    _ds('det_old', '2026-11-01T10:00:00')];
+  STATE.datasets.forEach(function (d) { d.family = 'dogdet' });
+  SEEN['dataset'].value = '';
+  paintDatasets();
+  if (SEEN['dataset'].value !== 'det_new')
+    bad.push('with no promoted dataset the picker did not start on the '
+             + 'newest: ' + JSON.stringify(SEEN['dataset'].value));
+  // A ViT RUN IS NEVER OFFERED A RESUME, even one that stopped half way
+  function rowFor(trainer) {
+    STATE.jobs = [{id: 'j', state: 'failed', meta: {family: 'leash'},
+                   argv: [], run: {name: 'r', resumable: true, epochs: 2,
+                                   metrics: null, trainer: trainer}}];
+    paintJobs();
+    return SEEN['jobs'].innerHTML || '';
+  }
+  if (rowFor('vit').indexOf('data-resume') >= 0)
+    bad.push('a ViT run is offered a resume');
+  // a detector run with no size picked started from the promoted detector
+  STATE.jobs = [{id: 'd', kind: 'train', state: 'running',
+                 meta: {family: 'dogdet'}, argv: [],
+                 run: {name: 'r', epochs: 1, metrics: null,
+                       trainer: 'yolo'}}];
+  paintJobs();
+  if ((SEEN['live'].innerHTML || '').indexOf('promoted detector') < 0)
+    bad.push('a detector run on the default start is chipped as '
+             + 'inherited weights');
+  if (rowFor('yolo').indexOf('data-resume') < 0)
+    bad.push('a YOLO run that fell over lost its resume');
+}).then(function () {
+  if (bad.length) { bad.forEach(function (b) { console.log('FAIL ' + b) });
+                    process.exit(1) }
+  console.log('ok');
+}).catch(function (e) { console.log('FAIL the drive threw ' + e); 
+                        process.exit(1) });
+function _ds(id, iso) {
+  return {id: id, family: 'leash', bundle: true, label_studio: 5,
+          built_at_iso: iso, counts: {total: 10, splits: {
+            train: {total: 10, share: 1.0, classes: {a: 10}}}}};
+}
+""".replace('__SCRIPT__', script).replace(
+        '__FORMS__', json.dumps({'leash': VIT_FORM, 'dogdet': DET_FORM,
+                                 'dogdet_fallback': DET_FALLBACK,
+                                 'dogbin': BIN_FORM})).replace(
+        '__FAMS__', json.dumps(FAMS))
+    with tempfile.TemporaryDirectory() as tmp:
+        js = os.path.join(tmp, 'trainer.js')
+        with open(js, 'w', encoding='utf-8') as fh:
+            fh.write(drive)
+        got = subprocess.run(['node', js], capture_output=True, text=True,
+                             timeout=90)
+    out = []
+    for line in (got.stdout or '').splitlines():
+        if line.startswith('FAIL '):
+            out.append('the recipe form: ' + line[5:])
+    if got.returncode and not out:
+        out.append('the recipe-form probe died: %s'
+                   % ((got.stderr or got.stdout or '').strip()[:300],))
+    return out
+
+
+def _with_root(fn):
+    """Run fn(tmp) with TRAINING_ROOT pointed at a fresh temporary root."""
+    tmp = tempfile.mkdtemp(prefix='adv_tp_vit_')
+    old = os.environ.get('TRAINING_ROOT')
+    os.environ['TRAINING_ROOT'] = tmp
+    try:
+        return fn(tmp)
+    finally:
+        if old is None:
+            os.environ.pop('TRAINING_ROOT', None)
+        else:
+            os.environ['TRAINING_ROOT'] = old
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _vit_run(tmp, name='leash_x_20261122-1200'):
+    """A ViT run directory shaped the way train_leash_vit.py leaves one."""
+    run = os.path.join(tmp, 'runs', 'vit', 'leash-models', name)
+    os.makedirs(os.path.join(run, 'bundle'))
+    with open(os.path.join(run, 'args.yaml'), 'w') as fh:
+        fh.write('framing: pad050\nepochs: 12\nstop_at: 4\nbatch: 16\n')
+    with open(os.path.join(run, 'results.csv'), 'w') as fh:
+        fh.write('epoch,train_loss,lr\n1,0.32,0.001\n2,0.18,0.00098\n')
+    open(os.path.join(run, 'trainable.pt'), 'w').close()
+    open(os.path.join(run, 'config.json'), 'w').close()
+    return run
+
+
+class _OldLauncher:
+    """A train_model that knows nothing of the ViT trainer: runs_root() is
+    the YOLO project, resumable() says yes to anything, and there is no
+    resume_refusal(). The page must still find a ViT run and refuse it a
+    resume on its own -- the guards below are graded against this, so they
+    cannot pass on the strength of whatever the real launcher does."""
+    PROJECTS = {'dogdet': {'task': 'detect', 'project': 'dogdetection'},
+                'dogbin': {'task': 'classify', 'project': 'dog-bin'},
+                'leash': {'task': 'classify', 'project': 'leash-models'}}
+
+    def runs_root(self, family, trainer=None):
+        import build_dataset as bd
+        spec = self.PROJECTS[family]
+        return os.path.join(bd.training_root(), 'runs', spec['task'],
+                            spec['project'])
+
+    def resumable(self, family, name):
+        return '/somewhere/weights/last.pt'
+
+
+def _vit_state_checks(tp, tm=None):
+    """What the page reads off a ViT run: found, scored, never resumable."""
+    if tm is None:
+        return (_vit_state_checks(tp, 'real') +
+                _vit_state_checks(tp, _OldLauncher()))
+    saved = tp._tm
+    if tm != 'real':
+        tp._tm = lambda: tm
+    try:
+        return [('(against %s) ' % ('the launcher' if tm == 'real' else
+                                    'a launcher with no ViT trainer')) + x
+                for x in _with_root(_vit_state_body(tp))]
+    finally:
+        tp._tm = saved
+
+
+def _vit_state_body(tp):
+    def body(tmp):
+        out = []
+        run = _vit_run(tmp)
+        # something called last.pt in it changes nothing: the ViT trainer
+        # cannot continue a run, whatever a file name suggests
+        os.makedirs(os.path.join(run, 'weights'))
+        open(os.path.join(run, 'weights', 'last.pt'), 'w').close()
+        got = tp._run_state('leash', os.path.basename(run))
+        if not got:
+            return ['a ViT run under runs/vit/leash-models is not found from '
+                    'the job that produced it']
+        if got.get('trainer') != 'vit':
+            out.append('a ViT run is not reported as one: %r'
+                       % (got.get('trainer'),))
+        if not (got.get('weights') or '').endswith('trainable.pt'):
+            out.append('a ViT run does not name the trainable.pt it saved: '
+                       '%r' % (got.get('weights'),))
+        # the schedule is 12 epochs long and the run stops at 4
+        if got.get('total_epochs') != 4:
+            out.append('a ViT run that stops at 4 epochs is drawn against '
+                       '%r' % (got.get('total_epochs'),))
+        if got.get('epochs') != 2:
+            out.append('a ViT run does not say how far it got: %r'
+                       % (got.get('epochs'),))
+        if got.get('resumable'):
+            out.append('a ViT run is reported resumable')
+        why = tp.resume_refusal('leash', os.path.basename(run)) or ''
+        if 'ViT' not in why or 'cannot be resumed' not in why:
+            out.append('a ViT run is not refused a resume for what it is: '
+                       '%r' % (why,))
+        # ...and a YOLO run of the same family is not refused for it
+        yolo = os.path.join(tmp, 'runs', 'classify', 'leash-models', 'yrun')
+        os.makedirs(os.path.join(yolo, 'weights'))
+        open(os.path.join(yolo, 'weights', 'last.pt'), 'w').close()
+        with open(os.path.join(yolo, 'args.yaml'), 'w') as fh:
+            fh.write('epochs: 100\n')
+        if tp.resume_refusal('leash', 'yrun') is not None:
+            out.append('a YOLO leash run is refused a resume as a ViT run')
+        st = tp._run_state('leash', 'yrun')
+        if not st or st.get('trainer') != 'yolo' or \
+                not (st.get('weights') or '').endswith('last.pt'):
+            out.append('a YOLO leash run is no longer found beside the ViT '
+                       'root: %r' % (st,))
+        return out
+    return body
+
+
+def _promoted_checks(tp):
+    """Which dataset each family's promoted model was trained on."""
+    tmp = tempfile.mkdtemp(prefix='adv_tp_best_')
+    old = tp.BEST_MODELS
+    try:
+        tp.BEST_MODELS = os.path.join(tmp, 'best_models.json')
+        with open(tp.BEST_MODELS, 'w') as fh:
+            json.dump({'projects': {
+                'dogdetection': {'best': {
+                    'run': 'det_run', 'weights': 'data/engines/x.pt'}},
+                'dog-bin': {'best': {'run': 'bin_run',
+                                     'dataset': 'dogbin_prom'}},
+                'leash-models': {'best': {'run': 'vit_run',
+                                          'dataset': 'leash_prom',
+                                          'trainer': 'vit'}}}}, fh)
+        out = []
+        got = {k: tp.promoted(k) for k in tp.ORDER}
+        if (got['dogbin'] or {}).get('dataset') != 'dogbin_prom':
+            out.append('the gate\'s promoted dataset is not read: %r'
+                       % (got['dogbin'],))
+        if (got['leash'] or {}).get('dataset') != 'leash_prom':
+            out.append('the leash model\'s promoted dataset is not read: %r'
+                       % (got['leash'],))
+        if (got['dogdet'] or {}).get('dataset') is not None:
+            out.append('a dataset was invented for the detector, whose entry '
+                       'names none: %r' % (got['dogdet'],))
+        if (got['dogdet'] or {}).get('weights') != 'data/engines/x.pt':
+            out.append('the detector\'s promoted weights are not read, so '
+                       'the pill cannot say it starts from them: %r'
+                       % (got['dogdet'],))
+        fams = {f['key']: f.get('promoted')
+                for f in tp.overview()['families']}
+        if (fams.get('leash') or {}).get('dataset') != 'leash_prom':
+            out.append('the overview does not carry the promoted dataset: %r'
+                       % (fams,))
+        # a registry that is missing or unreadable is no promoted model, not
+        # a page that will not draw
+        for junk in ('{not json', json.dumps({'projects': []}),
+                     json.dumps({'projects': {'dog-bin': {'best': None}}})):
+            with open(tp.BEST_MODELS, 'w') as fh:
+                fh.write(junk)
+            try:
+                if tp.promoted('dogbin') is not None:
+                    out.append('a broken registry %r still names a promoted '
+                               'model' % (junk[:30],))
+            except Exception as e:          # noqa: BLE001
+                out.append('a broken registry %r throws %s'
+                           % (junk[:30], type(e).__name__))
+        return out
+    finally:
+        tp.BEST_MODELS = old
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _resume_route_checks(tp, d):
+    """The resume ROUTE refuses a ViT run before a job is recorded."""
+    made = []
+
+    class FakeJobs:
+        LANES = ('build', 'train')
+
+        def submit(self, kind, argv, lane, label='', by='', meta=None, **kw):
+            made.append(argv)
+            return {'ok': True, 'job': {'id': 'probe'}, 'message': ''}
+
+    def body(tmp):
+        run = _vit_run(tmp)
+        # even a ViT run with something called last.pt in it: the trainer
+        # cannot continue it, whatever a file name suggests
+        os.makedirs(os.path.join(run, 'weights'))
+        open(os.path.join(run, 'weights', 'last.pt'), 'w').close()
+        saved = d._TRAIN.get('mod'), d._TRAIN.get('tried')
+        d._TRAIN.update(mod=tp, tried=True)
+        try:
+            got = d._train_resume(FakeJobs(), {'family': 'leash',
+                                               'run': os.path.basename(run)},
+                                  'boss')
+        finally:
+            d._TRAIN.update(mod=saved[0], tried=saved[1])
+        out = []
+        err = got.get('error') or ''
+        if 'ViT' not in err or 'cannot be resumed' not in err:
+            out.append('the resume route did not refuse a ViT run as one: '
+                       '%r' % (got,))
+        if made:
+            out.append('a job was recorded for a ViT resume: %r' % (made,))
+        return out
+    return _with_root(body)
+
+
+def _resume_lock_checks(d, break_run_dir=False):
+    """A YOLO leash run, resumed while the leash trainer is the ViT one,
+    still locks the dataset it reads. runs_root('leash') is the ViT root
+    then, and the route looked the run up there: no args.yaml, no dataset in
+    the job's meta, and the delete button free to take the dataset out from
+    under the resumed run. break_run_dir is the mutant: the launcher's
+    run_dir() gone, which is exactly the old lookup."""
+    import train_model as tm
+    made = []
+
+    class FakeJobs:
+        LANES = ('build', 'train')
+
+        def submit(self, kind, argv, lane, label='', by='', meta=None, **kw):
+            made.append(dict(meta or {}))
+            return {'ok': True, 'job': {'id': 'probe'}, 'message': ''}
+
+    def body(tmp):
+        if tm.trainer_of('leash') != 'vit':
+            return ['the registry no longer names the ViT trainer for leash, '
+                    'so this check tests nothing']
+        name = 'leash_y_20261122-1200'
+        run = os.path.join(tmp, 'runs', 'classify', 'leash-models', name)
+        ds = os.path.join(tmp, 'leash_20261115_aaaaaa')
+        os.makedirs(os.path.join(run, 'weights'))
+        os.makedirs(ds)
+        open(os.path.join(run, 'weights', 'last.pt'), 'w').close()
+        with open(os.path.join(run, 'args.yaml'), 'w') as fh:
+            fh.write('data: %s\nepochs: 3\n' % (ds,))
+        with open(os.path.join(run, 'results.csv'), 'w') as fh:
+            fh.write('epoch,metrics/accuracy_top1\n1,0.5\n')
+        saved = getattr(tm, 'run_dir', None)
+        if break_run_dir:
+            del tm.run_dir
+        try:
+            got = d._train_resume(FakeJobs(), {'family': 'leash', 'run': name},
+                                  'boss')
+        finally:
+            if break_run_dir:
+                tm.run_dir = saved
+        if not got.get('ok') or not made:
+            return ['a stopped YOLO leash run was not resumed: %r' % (got,)]
+        if made[0].get('dataset') != os.path.basename(ds):
+            return ['a resumed YOLO leash run locks dataset %r, not %r: the '
+                    'route looked for the run under the ViT root'
+                    % (made[0].get('dataset'), os.path.basename(ds))]
+        return []
+    return _with_root(body)
+
+
+def _start_trainer_checks(d, start=None):
+    """The START route refuses, before a job is recorded, what the ViT
+    launcher would refuse a second later: a form drawn for another trainer
+    (a tab open from before the leash model's move, whose epochs=200 is a
+    valid ViT key too), a size pill, a vit_python that is not there. A YOLO
+    family's form from before the trainer field existed still starts.
+    `start` is the route under test (a mutant's, or the dashboard's)."""
+    import train_model as tm
+    start = start or d._train_start
+    made = []
+
+    class FakeJobs:
+        LANES = ('build', 'train')
+
+        def submit(self, kind, argv, lane, label='', by='', meta=None, **kw):
+            made.append(argv)
+            return {'ok': True, 'job': {'id': 'probe'}, 'message': ''}
+
+    def body(tmp):
+        if tm.trainer_of('leash') != 'vit':
+            return ['the registry no longer names the ViT trainer for leash, '
+                    'so this check tests nothing']
+        for name, fam, pad in (('leash_20261122_aaaaaa', 'leash', True),
+                               ('dogbin_20261122_bbbbbb', 'dogbin', False)):
+            ds = os.path.join(tmp, name)
+            os.makedirs(os.path.join(ds, 'train', 'x'))
+            os.makedirs(os.path.join(ds, 'bundle'))
+            if pad:
+                os.makedirs(os.path.join(ds, 'pad050'))
+            with open(os.path.join(ds, 'bundle', 'manifest.json'), 'w') as fh:
+                json.dump({'family': fam}, fh)
+        out = []
+        old_py = os.environ.get('VIT_PYTHON')
+        os.environ['VIT_PYTHON'] = sys.executable
+        try:
+            leash = {'family': 'leash', 'dataset': 'leash_20261122_aaaaaa',
+                     'params': {'epochs': '200'}}
+            for what, extra, env_py, want in (
+                    ('a form with no trainer (drawn before the move)', {},
+                     None, 'out of date'),
+                    ('a YOLO form for the ViT trainer', {'trainer': 'yolo'},
+                     None, 'out of date'),
+                    ('a size pill', {'trainer': 'vit',
+                                     'weights': 'yolo26x-cls.pt'},
+                     None, 'not taken by the ViT trainer'),
+                    ('no vit_python', {'trainer': 'vit'},
+                     os.path.join(tmp, 'no_such_python'), 'vit_python')):
+                if env_py:
+                    os.environ['VIT_PYTHON'] = env_py
+                made[:] = []
+                got = start(FakeJobs(), dict(leash, **extra), 'boss')
+                os.environ['VIT_PYTHON'] = sys.executable
+                if want not in (got.get('error') or '') or made:
+                    out.append('the start route took %s: %r, %d job(s)'
+                               % (what, got, len(made)))
+            made[:] = []
+            got = start(FakeJobs(), dict(leash, trainer='vit'), 'boss')
+            if not got.get('ok') or len(made) != 1:
+                out.append('a current ViT form was refused: %r' % (got,))
+            made[:] = []
+            got = start(FakeJobs(), {'family': 'dogbin',
+                                     'dataset': 'dogbin_20261122_bbbbbb',
+                                     'params': {}}, 'boss')
+            if not got.get('ok') or len(made) != 1:
+                out.append('a YOLO family\'s form with no trainer field was '
+                           'refused: %r' % (got,))
+        finally:
+            if old_py is None:
+                os.environ.pop('VIT_PYTHON', None)
+            else:
+                os.environ['VIT_PYTHON'] = old_py
+        return out
+    return _with_root(body)
+
+
+def _broken_registry_checks(tp):
+    """train_model refuses a best_models.json that will not parse with a
+    SystemExit -- which `except Exception` does not catch, and the page's
+    job rows ask it for the leash runs root. The page still finds the runs
+    it can spell without it, and says nothing worse than that."""
+    import train_model as tm
+
+    def body(tmp):
+        broken = os.path.join(tmp, 'best_models.json')
+        with open(broken, 'w') as fh:
+            fh.write('{"projects": ')
+        saved = tm.REGISTRY
+        tm.REGISTRY = broken
+        try:
+            got = tp._run_roots('leash')
+        except BaseException as e:        # noqa: BLE001 - SystemExit too
+            return ['a broken best_models.json took the page down with it: '
+                    '%s: %s' % (type(e).__name__, e)]
+        finally:
+            tm.REGISTRY = saved
+        if not got:
+            return ['with a broken best_models.json the page finds no run '
+                    'root at all']
+        return []
+    return _with_root(body)
+
+
+def _mutant_fn(d, name, old, new):
+    """One dashboard function re-compiled with `old` -> `new`, against a
+    copy of the module's globals (the loaded module is left alone)."""
+    import inspect
+    fn = getattr(d, name)
+    src = inspect.getsource(fn)
+    if src.count(old) != 1:
+        raise AssertionError('mutant anchor %r found %d times in %s -- '
+                             'update the mutant' % (old[:60], src.count(old),
+                                                    name))
+    ns = dict(fn.__globals__)
+    exec(compile(src.replace(old, new), fn.__code__.co_filename, 'exec'), ns)
+    return ns[name]
+
+
+# (what is broken, old, new) in dashboard._train_start
+START_MUTANTS = [
+    ('a form for another trainer accepted',
+     "        if sent != trainer and (sent or trainer != 'yolo'):",
+     '        if False:'),
+    ('a size pill accepted for the ViT trainer',
+     "            if size:\n                return {'error': '--weights is "
+     "not taken",
+     "            if False:\n                return {'error': '--weights is "
+     "not taken"),
+    ('vit_python not checked before a job is recorded',
+     '            tm.vit_python()\n', '            pass\n'),
+]
+
+
+def _mutant_tp(old, new):
+    """train_page with one guard broken, loaded from a temporary copy.
+
+    The copy sits in a tools/dashboard/ of its own, so its REPO is a temp
+    directory and nothing it could write lands in the repo.
+    """
+    import train_page as tp
+    with open(tp.__file__) as fh:
+        src = fh.read()
+    if src.count(old) != 1:
+        raise AssertionError('mutant anchor %r found %d times -- update the '
+                             'mutant' % (old[:60], src.count(old)))
+    top = tempfile.mkdtemp(prefix='adv_tp_mut_')
+    try:
+        d = os.path.join(top, 'tools', 'dashboard')
+        os.makedirs(d)
+        path = os.path.join(d, 'train_page.py')
+        with open(path, 'w') as fh:
+            fh.write(src.replace(old, new))
+        spec = importlib.util.spec_from_file_location('train_page_mutant',
+                                                      path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    finally:
+        # loaded is loaded: nothing in the module reads its own file again
+        shutil.rmtree(top, ignore_errors=True)
+    mod.BEST_MODELS = tp.BEST_MODELS
+    return mod
+
+
+# (what is broken, where: 'html' or 'py', old, new, which check bites)
+PAGE_MUTANTS = [
+    ('YOLO size pills drawn on a ViT form', 'html',
+     "  if(TRAINER==='vit'){\n    $('wsel')", "  if(false){\n    $('wsel')",
+     'drive'),
+    ('the trainer ignored from show-defaults', 'html',
+     "TRAINER=j.trainer==='vit'?'vit':'yolo';", "TRAINER='yolo';", 'drive'),
+    ('the promoted-detector tooltip dropped', 'html',
+     "var prom=src?src==='promoted':isPromotedStart(inherited);",
+     'var prom=false;', 'drive'),
+    ('a fallback start called the promoted one', 'html',
+     "var prom=src?src==='promoted':isPromotedStart(inherited);",
+     'var prom=true;', 'drive'),
+    ('the gate matched as promoted on any name', 'html',
+     "return String(w).split('/').pop()===String(p).split('/').pop();",
+     'return true;', 'drive'),
+    ('the promoted dataset not the default', 'html',
+     '  rows.forEach(function(d){if(prom&&d.id===prom&&!d.unfinished)'
+     'pick=d.id});\n', '', 'drive'),
+    ('resume offered on a ViT run', 'html',
+     "j.run.trainer!=='vit'&&", '', 'drive'),
+    ('the ultralytics box sent to a ViT run', 'html',
+     "  if(TRAINER==='vit')return out;\n", '', 'drive'),
+    ('inherited_why never shown', 'html',
+     "var why=j.inherited_why?' ('+j.inherited_why+')':'';", "var why='';",
+     'drive'),
+    ('the ViT runs root not searched', 'py',
+     'for root in first + [yolo, vit]:',
+     'for root in first + [yolo]:', 'state'),
+    ('a ViT run reported resumable', 'py',
+     "    if trainer == 'vit':\n        out['resumable'] = False",
+     "    if False:\n        out['resumable'] = False", 'state'),
+    ('a ViT run drawn against its 12-epoch schedule', 'py',
+     'if stop_at and stop_at > 0:', 'if False:', 'state'),
+    ('a ViT run\'s trainable.pt not named', 'py',
+     "for cand in ((vit,) if trainer == 'vit' else (best, last)):",
+     'for cand in (best, last):', 'state'),
+    ('resume_refusal never refusing', 'py',
+     "    if trainer != 'vit':\n        return None",
+     "    if True:\n        return None", 'route'),
+    ('the trainer not sent with a start', 'html',
+     "params:over,trainer:TRAINER};", "params:over};", 'drive'),
+    ('a failed form load keeps the last form', 'html',
+     "    FIELDS=[]; PARAMS={}; TRAINER='yolo'; WSEL='';",
+     '    FIELDS=[];', 'drive'),
+    ('a default detector start chipped as inherited weights', 'html',
+     "(m.family==='dogdet'\n                                   ?'promoted "
+     "detector':'inherited weights')",
+     "('inherited weights')", 'drive'),
+    ('a SystemExit from train_model taking the page down', 'py',
+     '        first = [tm.runs_root(family)]\n    except (Exception, '
+     'SystemExit):',
+     '        first = [tm.runs_root(family)]\n    except Exception:',
+     'broken'),
+    ('the promoted dataset not read', 'py',
+     "out = {k: best.get(k) for k in ('run', 'dataset', 'weights',",
+     "out = {k: best.get(k) for k in ('run', 'weights',", 'promoted'),
+]
+
+
+def recipe_checks(bad, d):
+    """The page against the promoted recipes, and a mutant per guard."""
+    import train_page as tp
+    html = tp.page_html(account=('', ''))
+    bad.extend(_trainer_drive(html))
+    bad.extend(_vit_state_checks(tp))
+    bad.extend(_promoted_checks(tp))
+    bad.extend(_resume_route_checks(tp, d))
+    bad.extend(_resume_lock_checks(d))
+    bad.extend(_start_trainer_checks(d))
+    bad.extend(_broken_registry_checks(tp))
+    for what, old, new in START_MUTANTS:
+        try:
+            got = _start_trainer_checks(
+                d, _mutant_fn(d, '_train_start', old, new))
+        except AssertionError as e:
+            bad.append('mutant "%s": %s' % (what, e))
+            continue
+        if not got:
+            bad.append('mutant "%s": the check still passes -- it proves '
+                       'nothing' % (what,))
+    if not _resume_lock_checks(d, break_run_dir=True):
+        bad.append('mutant "the resume route looks a YOLO leash run up under '
+                   'the ViT root": the check still passes -- it proves '
+                   'nothing')
+    if shutil.which('node') is None:
+        print('SKIP the page-script mutants: node is not on PATH')
+    caught = 0
+    for what, where, old, new, check in PAGE_MUTANTS:
+        try:
+            if where == 'html':
+                if shutil.which('node') is None:
+                    continue
+                if html.count(old) != 1:
+                    raise AssertionError('mutant anchor %r found %d times -- '
+                                         'update the mutant'
+                                         % (old[:60], html.count(old)))
+                got = _trainer_drive(html.replace(old, new))
+            else:
+                mod = _mutant_tp(old, new)
+                got = {'state': lambda: _vit_state_checks(mod),
+                       'promoted': lambda: _promoted_checks(mod),
+                       'route': lambda: _resume_route_checks(mod, d),
+                       'broken': lambda: _broken_registry_checks(mod)}[check]()
+        except AssertionError as e:
+            bad.append('mutant "%s": %s' % (what, e))
+            continue
+        except Exception as e:            # noqa: BLE001
+            got = ['threw %s' % (type(e).__name__,)]
+        if not got:
+            bad.append('mutant "%s": the check still passes -- it proves '
+                       'nothing' % (what,))
+        else:
+            caught += 1
+    print('%d of %d recipe-page mutants caught' % (caught, len(PAGE_MUTANTS)))
+
+
 def main():
     bad = []
     try:
@@ -1216,7 +2033,8 @@ def main():
               % (type(e).__name__, e))
         return 1
     for fn, args in ((page_checks, ()), (outcome_checks, ()),
-                     (route_checks, (d,)), (argv_checks, (d,))):
+                     (route_checks, (d,)), (argv_checks, (d,)),
+                     (recipe_checks, (d,))):
         try:
             fn(bad, *args)
         except Exception as e:            # noqa: BLE001

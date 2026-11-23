@@ -92,6 +92,11 @@ EXTRA = (
     # edited copies (2026-11-17). New, so `git add -f`.
     'tools/detect/tests/adv_audit_gen2.py',
     'tools/detect/tests/_stand_in.py',
+    # The /train page's leash button trains the DINOv3 ViT: its trainer
+    # (the port of the promoted model's finetune.py) and its check
+    # (2026-11-22). New, so `git add -f`.
+    'tools/detect/train_leash_vit.py',
+    'tools/detect/tests/adv_train_leash_vit.py',
 )
 
 # '.js' IS NOT HERE, deliberately. It used to be, and it took ten tracked

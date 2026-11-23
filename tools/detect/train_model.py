@@ -8,11 +8,26 @@
 
 WHERE THE PARAMETERS COME FROM. Not a list written down here -- a list here is
 correct until somebody trains a better run and silently wrong afterwards. The
-starting point is the args.yaml of the BEST-SCORING run in this family's
-project, which is ultralytics' own record of what that run was launched with.
-Whatever was learned by getting a good run is therefore what the next one
-starts from, and `--show-defaults` prints it so nobody has to guess what they
-are about to inherit. Best-scoring, not most recent: see last_args().
+starting point is the args.yaml of the PROMOTED run in this family's project
+(the one data/best_models.json names), which is ultralytics' own record of
+what the shipping model was launched with; only when no promoted run can be
+found is it the BEST-SCORING run instead. Whatever was learned by getting the
+model that earned the slot is therefore what the next one starts from, and
+`--show-defaults` prints it, and says which of the two it was, so nobody has
+to guess what they are about to inherit. See last_args().
+
+WHERE THE WEIGHTS COME FROM. The detector's promoted model was a fine-tune of
+the detector before it, so its recipe (25 epochs at lr0 0.002) is a fine-tune
+recipe: the detector starts from the PROMOTED checkpoint, not from COCO. The
+classifiers start from the base network their promoted runs started from. See
+start_weights().
+
+THE LEASH CLASSIFIER IS NOT A YOLO MODEL ANY MORE. The promoted one is a
+DINOv3 ViT fine-tune, and best_models.json says so ("trainer": "vit"). For it
+this launcher reads the recipe out of the promoted model's own summary.json,
+checks it, and hands the run to tools/detect/train_leash_vit.py under the
+interpreter that has torch + transformers. `--trainer yolo` still trains a
+YOLO leash classifier from the command line.
 
 EVERY KEY IS CHECKED AGAINST ULTRALYTICS ITSELF. The settable keys are
 DEFAULT_CFG_DICT in the installed version, not a list copied off the
@@ -58,9 +73,22 @@ import build_dataset as bd                                    # noqa: E402
 # classifiers (dogbin_008, leash_v2_001) are yolo26x-cls, and offering
 # yolo11x-cls as the family's base quietly started every new classifier from a
 # different network than the one that earned the slot.
+#
+# 'start': 'promoted' -- the family's default start is the PROMOTED model's
+# own checkpoint (best_models.json best.weights, relative to the repo), with
+# 'weights' as the fallback when that file is not on this machine. Only the
+# detector: its promoted run was a 25-epoch, lr0 0.002 fine-tune of the
+# detector before it, and that recipe applied to COCO weights is a different
+# and under-trained run. The dog-bin gate is NOT one: its promoted run
+# started from yolo26x-cls.pt and trained 500 epochs at lr0 0.01, and
+# re-running that recipe on top of the promoted gate is not its recipe.
+#
+# 'trainer': 'promoted' -- which trainer runs this family is whatever trained
+# its promoted model (best_models.json best.trainer: 'vit', else 'yolo'). See
+# trainer_of().
 PROJECTS = {
     'dogdet': {'task': 'detect', 'project': 'dogdetection',
-               'weights': 'yolo26x.pt'},
+               'weights': 'yolo26x.pt', 'start': 'promoted'},
     'dogbin': {'task': 'classify', 'project': 'dog-bin',
                'weights': 'yolo26x-cls.pt'},
     # 'leash-models', hyphen: the spelling best_models.json tracks,
@@ -70,8 +98,55 @@ PROJECTS = {
     # project nobody tracks, and landed in a project the dashboard config
     # hides. One spelling, and it is the one every other record uses.
     'leash': {'task': 'classify', 'project': 'leash-models',
-              'weights': 'yolo26x-cls.pt'},
+              'weights': 'yolo26x-cls.pt', 'trainer': 'promoted'},
 }
+
+TRAINERS = ('yolo', 'vit')
+
+# The promoted model per project, by hand (see its own _comment). A module
+# constant so the checks can point it at a fixture.
+REGISTRY = os.path.join(REPO, 'data', 'best_models.json')
+
+# The ViT leash trainer, run as its own process under vit_python: torch +
+# transformers live in another environment than ultralytics does.
+VIT_TRAINER = os.path.join(HERE, 'train_leash_vit.py')
+
+# The one framing the ViT trainer reads (<dataset>/pad050/...), which is also
+# the one production cuts for it (leash_vit.FRAMINGS). Named here rather than
+# imported: leash_vit is fine to import, but this file runs in the dashboard
+# process too, and a constant is one fewer thing that can fail to load there.
+VIT_FRAMING = 'pad050'
+
+# The ViT recipe the form offers: finetune.py's RECIPE_FLAGS plus stop_at,
+# which is everything the promoted model's summary.json records about how it
+# was trained (its "recipe", and "args" for stop_at). The VALUES are not here:
+# they are read out of the promoted model's directory, for the same reason the
+# YOLO parameters are read out of the promoted run's args.yaml.
+VIT_FIELDS = (
+    ('epochs', 'int', 'length of the cosine schedule, in epochs. Training '
+                      'stops at stop_at, so this sets how fast the learning '
+                      'rate falls, not how long the run is'),
+    ('stop_at', 'int', 'the epoch training stops at, at most epochs (the '
+                       'promoted model stopped at 4 of a 12-epoch schedule)'),
+    ('batch', 'int', 'crops per step'),
+    ('lr_head', 'float', 'AdamW learning rate of the head'),
+    ('lr_backbone', 'float', 'AdamW learning rate of the last unfrozen block '
+                             'and the final norm'),
+    ('layer_decay', 'float', 'each unfrozen block below the last trains at '
+                             'this times the learning rate of the one above'),
+    ('wd', 'float', 'AdamW weight decay'),
+    ('warmup_epochs', 'float', 'epochs of linear warmup before the cosine'),
+    ('clip', 'float', 'gradient-norm clip'),
+    ('head_dropout', 'fraction', 'dropout in front of the head'),
+    ('unfreeze', 'int', 'how many of the last ViT blocks train; the rest stay '
+                        'frozen'),
+    ('res', 'int', 'the square letterbox the crop is fed at'),
+    ('framing', 'text', 'how the crop is cut around the detector box: pad050 '
+                        '= grown by half its long side. The dataset holds '
+                        'pad050 crops and production cuts pad050, so it is '
+                        'the only one'),
+    ('seed', 'int', 'the random seed, so a run can be repeated'),
+)
 
 # Keys that belong to a RUN rather than to how it trains: inheriting them from
 # a previous run would point the new one at the old dataset, or write it into
@@ -138,10 +213,117 @@ def _cfg_tables():
             'int': set(CFG_INT_KEYS), 'bool': set(CFG_BOOL_KEYS)}
 
 
-def runs_root(family):
+def promoted_entry(family):
+    """best_models.json's `best` for this family's project, or {} when the
+    file is not there or names nothing promoted for this project.
+
+    A FILE THAT IS THERE AND WILL NOT PARSE IS AN ERROR, not "nothing
+    promoted". Every caller has a fallback for nothing promoted, and every
+    fallback is the trap the registry exists to close: the leash button
+    switched to the YOLO trainer and the detector to COCO weights -- a
+    25-epoch fine-tune recipe on a network it was never fine-tuned from --
+    under a subtitle that only said "no promoted run found". best_models.py
+    writes the file atomically, so this is a hand edit with a typo in it,
+    and the person who made it wants to hear about it now.
+    """
+    try:
+        with open(REGISTRY) as fh:
+            doc = json.load(fh)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise SystemExit('data/best_models.json cannot be read (%s): '
+                         'nothing is trained until it can, because every '
+                         'start and recipe here is read from it' % (e,))
+    projects = doc.get('projects') if isinstance(doc, dict) else None
+    if not isinstance(projects, dict):
+        raise SystemExit('data/best_models.json has no "projects" table, so '
+                         'it names no promoted model for anything -- fix the '
+                         'file rather than train without one')
+    entry = projects.get(PROJECTS[family]['project'])
+    if entry is None:
+        return {}
+    got = entry.get('best') if isinstance(entry, dict) else entry
+    if got is None:
+        return {}
+    if not isinstance(got, dict):
+        raise SystemExit('data/best_models.json projects.%s.best is not an '
+                         'object' % (PROJECTS[family]['project'],))
+    return got
+
+
+def trainer_of(family):
+    """Which trainer runs this family: 'yolo', or 'vit' when the family
+    follows its promoted model and that model was trained by the ViT trainer.
+    """
+    want = PROJECTS[family].get('trainer') or 'yolo'
+    if want == 'promoted':
+        return 'vit' if promoted_entry(family).get('trainer') == 'vit' \
+            else 'yolo'
+    return want
+
+
+def _trainer(family, trainer=None):
+    """An explicit --trainer, checked, or the family's own."""
+    got = trainer or trainer_of(family)
+    if got not in TRAINERS:
+        raise SystemExit('no such trainer: %s (%s)'
+                         % (got, ', '.join(TRAINERS)))
+    if got == 'vit' and not PROJECTS[family].get('trainer'):
+        raise SystemExit('only the leash classifier has a ViT trainer; %s '
+                         'trains with ultralytics' % (family,))
+    return got
+
+
+def runs_root(family, trainer=None):
+    """Where this family's runs are written -- per trainer, because a ViT run
+    is not an ultralytics run: <root>/runs/vit/<project> beside
+    <root>/runs/<task>/<project>, so nothing that walks the YOLO project for a
+    recipe or a resume ever reads a ViT run's args.yaml as an ultralytics
+    one. With no trainer named, the family's own (trainer_of)."""
     spec = PROJECTS[family]
+    if (trainer or trainer_of(family)) == 'vit':
+        return os.path.join(bd.training_root(), 'runs', 'vit',
+                            spec['project'])
     return os.path.join(bd.training_root(), 'runs', spec['task'],
                         spec['project'])
+
+
+def _plain_name(name):
+    return bool(name) and os.sep not in str(name) and \
+        str(name) not in ('.', '..')
+
+
+def is_vit_run(family, name):
+    """Is <name> a run the ViT trainer wrote?"""
+    if not family or not _plain_name(name) or \
+            not PROJECTS.get(family, {}).get('trainer'):
+        return False
+    return os.path.isdir(os.path.join(runs_root(family, 'vit'), str(name)))
+
+
+def run_dir(family, name):
+    """The directory of a run of this family, whichever trainer wrote it, or
+    None. A ViT run is looked for first: under trainer vit that is where the
+    page's runs go, and a YOLO run of the same name cannot exist alongside
+    it (the name carries the second it was launched)."""
+    if not family or not _plain_name(name):
+        return None
+    if is_vit_run(family, name):
+        return os.path.join(runs_root(family, 'vit'), str(name))
+    path = os.path.join(runs_root(family, 'yolo'), str(name))
+    return path if os.path.isdir(path) else None
+
+
+def resume_refusal(family, name):
+    """Why this run cannot be resumed when the reason is what it IS rather
+    than how far it got, or None. The page's resume route shows this text."""
+    if is_vit_run(family, name):
+        return ('%s is a ViT run, and ViT runs cannot be resumed: the ViT '
+                'trainer keeps no optimiser state or epoch checkpoint to '
+                'continue from. '
+                'Start a new run.' % (name,))
+    return None
 
 
 def trained(run_dir):
@@ -206,14 +388,24 @@ def scored(run_dir, task):
 
 
 def last_args(family):
-    """(params, where, label) from the BEST-SCORING run in this project.
+    """(params, where, label) from the PROMOTED run in this project, or the
+    BEST-SCORING one when no promoted run can be found.
 
     ultralytics writes args.yaml into every run directory, so the record of
     what a run was launched with is the run itself. Parsed by hand rather
     than with pyyaml: the file is flat `key: value` and the dashboard's
     environment has no yaml.
 
-    NEWEST WAS THE WRONG RULE, and dog-bin is the proof. Somebody turned every
+    THE PROMOTED RUN WINS OUTRIGHT, score or not. The model that ships is a
+    judgement in best_models.json, not an argmax over results.csv -- and the
+    score in a run's results.csv is on that run's OWN val set, so two runs on
+    different datasets are not even ranked by the same thing. "Train again"
+    means "train the way the shipping model was trained", and a run that
+    happens to print a higher number on an easier val set is not that.
+
+    THE BEST SCORE IS THE FALLBACK, for a project whose registry entry names
+    no run that is readable here. NEWEST WAS THE WRONG RULE for that, and
+    dog-bin is the proof. Somebody turned every
     augmentation off for one hand-launched run; the next run through this page
     inherited those zeros because that wreck was the most recent thing in the
     directory, memorised the training set by epoch 20 (train loss 0.03, val
@@ -226,8 +418,22 @@ def last_args(family):
     trained on different datasets are not strictly comparable. That is
     accepted: what is being chosen here is a starting point a human then edits
     on a form, and the form says which run it came from.
+
+    Always the YOLO project: this is an ultralytics recipe, and a ViT run's
+    args.yaml under runs/vit/ is a different trainer's vocabulary.
     """
-    root = runs_root(family)
+    # The promoted classifiers were trained by hand into top-level
+    # directories before this launcher existed, so the promoted run is looked
+    # for there too (see _promoted_args_path) -- without that a fresh family
+    # fell straight through to ultralytics' own defaults, 100 epochs and no
+    # augmentation recipe, while the recipe that produced the shipping model
+    # sat readable in its run directory.
+    promoted = _promoted_args_path(family)
+    if promoted:
+        out = _read_args(promoted)
+        if out:
+            return out, promoted, 'the promoted run'
+    root = runs_root(family, 'yolo')
     task = PROJECTS[family]['task']
     cands = []
     try:
@@ -239,17 +445,6 @@ def last_args(family):
             cands.append((scored(run, task), os.path.getmtime(path), path))
     except OSError:
         pass
-    # NO RUN IN THE PROJECT DIRECTORY IS THE ORDINARY CASE, not the odd one:
-    # the promoted classifiers were trained by hand into top-level directories
-    # before this launcher existed, so a fresh family here fell straight
-    # through to ultralytics' own defaults -- 100 epochs, no augmentation
-    # recipe -- while the recipe that actually produced the promoted model sat
-    # readable in its run directory. The promoted run is the one somebody
-    # would copy by hand, and it competes with the rest on its score.
-    promoted = _promoted_args_path(family)
-    if promoted:
-        cands.append((scored(os.path.dirname(promoted), task),
-                      os.path.getmtime(promoted), promoted))
     if not cands:
         return {}, None, ''
     # an unscored run ranks below every scored one, and the newest breaks a tie
@@ -258,9 +453,17 @@ def last_args(family):
     out = _read_args(path)
     if not out:
         return {}, None, ''
-    label = ('the promoted run' if path == promoted else
-             'the best run so far' if best[0] is not None else 'the last run')
+    label = 'the best run so far' if best[0] is not None else 'the last run'
     return out, path, label
+
+
+def inherited_why(label, source):
+    """Which rule picked the inherited run, in the words the form shows."""
+    if not source:
+        return None
+    if label == 'the promoted run':
+        return 'promoted run'
+    return 'best-scoring run (no promoted run found)'
 
 
 def _read_args(path):
@@ -288,24 +491,31 @@ def _read_args(path):
 def _promoted_args_path(family):
     """The promoted run's args.yaml, when the registry can name one.
 
-    data/best_models.json records the promoted weights per project; the run
-    directory is two levels up from best.pt, and its args.yaml is the recipe
-    that produced the model this family currently ships. The path is tried
-    against the training root and the repo, because the detector's registry
-    entry points at an exported engine under data/ rather than a run -- that
-    one resolves nowhere, and the detector keeps its old behaviour.
+    data/best_models.json records the promoted run per project. Tried first
+    by its NAME, as a directory of this family's YOLO project: the
+    detector's entry points its weights at a copy under data/engines/, which
+    is no run directory at all, so the weights route below resolved nowhere
+    for it and the detector's recipe came in only because it also happened to
+    score best. Then by its weights: the run directory is two levels up from
+    best.pt, against the training root and the repo, which is how the
+    hand-trained classifiers in top-level directories are found.
+
+    A promoted model some OTHER trainer produced (the ViT leash model) has no
+    ultralytics recipe to give, and is not looked for.
     """
-    spec = PROJECTS[family]
-    try:
-        with open(os.path.join(REPO, 'data', 'best_models.json')) as fh:
-            promoted = json.load(fh)['projects'][spec['project']]['best']
-        weights = promoted['weights']
-    except (OSError, ValueError, KeyError, TypeError):
+    best = promoted_entry(family)
+    if not best or (best.get('trainer') or 'yolo') != 'yolo':
         return None
-    if not weights:
-        return None
-    for base in (bd.training_root(), REPO):
-        run = os.path.dirname(os.path.dirname(os.path.join(base, weights)))
+    tries = []
+    run = best.get('run')
+    if isinstance(run, str) and _plain_name(run):
+        tries.append(os.path.join(runs_root(family, 'yolo'), run))
+    weights = best.get('weights')
+    if isinstance(weights, str) and weights:
+        for base in (bd.training_root(), REPO):
+            tries.append(os.path.dirname(os.path.dirname(
+                os.path.join(base, weights))))
+    for run in tries:
         path = os.path.join(run, 'args.yaml')
         if os.path.isfile(path) and trained(run):
             return path
@@ -314,6 +524,26 @@ def _promoted_args_path(family):
 
 def _coerce(key, value, tables):
     """One value, as the type ultralytics declares for that key."""
+    if key == 'pretrained':
+        # A PATH HERE TRAINED FROM RANDOM INIT. ultralytics takes pretrained
+        # as a bool OR a checkpoint path, but it is not among its bool keys,
+        # so it fell to the default's type below -- and any text that is not
+        # "true" came out False: `pretrained=<a .pt>` typed into the params
+        # box asked for that checkpoint and got no pretrained weights at all,
+        # under a form that showed the path. A checkpoint to start from is
+        # the weights selector's job (--weights), where it is resolved,
+        # digested and recorded as the run's start.
+        if isinstance(value, bool):
+            return value
+        text = str(value).strip().lower()
+        if text in ('true', '1', 'yes', 'on'):
+            return True
+        if text in ('false', '0', 'no', 'off'):
+            return False
+        raise ValueError('pretrained is true or false here, not %r -- to '
+                         'start from a checkpoint, choose it with the weights '
+                         'selector (--weights), not the parameters'
+                         % (value,))
     if key in tables['bool']:
         if isinstance(value, bool):
             return value
@@ -439,10 +669,11 @@ def _version():
         return '?'
 
 
-def find_dataset(family, want):
+def find_dataset(family, want, trainer=None):
     """A dataset by id, by name, or by path -- and it must be one of this
     family's, because training a detector on crops fails deep inside
-    ultralytics with a message about channels."""
+    ultralytics with a message about channels. For the ViT leash trainer it
+    must also carry the pad050 crops that trainer reads."""
     root = bd.training_root()
     path = want if os.path.isabs(want) else os.path.join(root, want)
     if not os.path.isdir(path):
@@ -478,6 +709,22 @@ def find_dataset(family, want):
         if not os.path.isdir(os.path.join(path, 'train')):
             raise SystemExit('%s has no train/ directory, so it is not a '
                              'classification dataset' % (path,))
+    # THE ViT TRAINER READS ITS OWN FRAMING. The crops under train/ and val/
+    # are the production YOLO framing (the detector box); the ViT model was
+    # trained, and is run by gate_store, on pad050 crops cut from the full
+    # frame -- which a build writes into <dataset>/pad050/. A leash dataset
+    # from before that is a dataset this trainer cannot read, and saying so
+    # here beats a run that dies on its first missing file.
+    if PROJECTS[family].get('trainer') and \
+            _trainer(family, trainer) == 'vit' and \
+            not os.path.isdir(os.path.join(path, VIT_FRAMING)):
+        raise SystemExit(
+            '%s has no %s/ directory, which the ViT leash trainer reads -- '
+            'rebuild the dataset: it has no %s crops (or add them to this '
+            'one: build_dataset.py --family leash --add-framing %s '
+            '--dataset %s)' % (os.path.basename(path), VIT_FRAMING,
+                               VIT_FRAMING, VIT_FRAMING,
+                               os.path.basename(path)))
     return {'path': path, 'data': data, 'id': os.path.basename(path),
             'manifest': got,
             'manifest_sha256': bd.sha256(man) if os.path.isfile(man) else None}
@@ -497,10 +744,15 @@ def resumable(family, name):
     it, reading back the arguments it was launched with -- but only while the
     run directory it wrote them into is still there. A run that never finished
     an epoch has nothing to continue from and is a fresh start, not a resume.
+
+    Never a ViT run (resume_refusal says why). A YOLO run of a family whose
+    page trainer is now the ViT one is still found in its YOLO project.
     """
     if not family or not name or os.sep in str(name):
         return None
-    run = os.path.join(runs_root(family), str(name))
+    if is_vit_run(family, name):
+        return None
+    run = os.path.join(runs_root(family, 'yolo'), str(name))
     last = os.path.join(run, 'weights', 'last.pt')
     if not os.path.isfile(last) or \
             not os.path.isfile(os.path.join(run, 'args.yaml')):
@@ -554,6 +806,9 @@ def resume(family, name, by=''):
     settings than the epochs before it would produce one results.csv covering
     two different runs.
     """
+    why = resume_refusal(family, name)
+    if why:
+        raise SystemExit(why)
     last = resumable(family, name)
     if last is None:
         raise SystemExit('%s cannot be resumed: no weights/last.pt beside an '
@@ -665,12 +920,15 @@ def comet_env(env_file=None):
 
 
 def launch(family, dataset, overrides=None, weights=None, name=None,
-           by='', dry_run=False):
+           by='', dry_run=False, trainer=None):
     """Resolve everything, refuse anything wrong, then train."""
     if family not in PROJECTS:
         raise SystemExit('no such model: %s' % (family,))
+    if _trainer(family, trainer) == 'vit':
+        return launch_vit(dataset, overrides=overrides, weights=weights,
+                          name=name, by=by, dry_run=dry_run)
     tables = _cfg_tables()
-    ds = find_dataset(family, dataset)
+    ds = find_dataset(family, dataset, trainer='yolo')
     params, whence, source, bad = resolve(family, overrides, tables)
     if bad:
         for line in bad:
@@ -683,7 +941,10 @@ def launch(family, dataset, overrides=None, weights=None, name=None,
     save_dir = os.path.join(project, name)
     if os.path.exists(save_dir):
         raise SystemExit('%s already exists' % (save_dir,))
-    model = weights or _inherited_weights(family) or spec['weights']
+    if weights:
+        model, model_from = weights, 'you'
+    else:
+        model, model_from, _src = start_weights(family)
     started = int(time.time())
     # Taken now, not when the run ends: a training run is hours long, and the
     # manifest is written at the end, so this recorded whatever was checked
@@ -692,17 +953,24 @@ def launch(family, dataset, overrides=None, weights=None, name=None,
 
     print('training %s on %s' % (family, ds['id']), flush=True)
     print('  weights   %s' % (model,), flush=True)
+    print('            (%s)' % (model_from,), flush=True)
     print('  data      %s' % (ds['data'],), flush=True)
     print('  run       %s' % (save_dir,), flush=True)
     print('  inherited %s' % (source or 'nothing — ultralytics defaults'),
           flush=True)
+    why = inherited_why(last_args(family)[2], source)
+    if why:
+        print('            (%s)' % (why,), flush=True)
     for key in sorted(params):
         print('  %-14s %-10r %s' % (key, params[key],
                                     whence.get(key, '')), flush=True)
     if dry_run:
         print('\n--dry-run: nothing was started', flush=True)
+        # the start too: the form's tooltip says what show_defaults said,
+        # and this is what YOLO() would actually have been handed
         return {'ok': True, 'dry_run': True, 'params': params,
-                'save_dir': save_dir, 'dataset': ds['id']}
+                'save_dir': save_dir, 'dataset': ds['id'],
+                'weights': model, 'weights_from': model_from}
 
     # THE COMET PROJECT IS SET BY ENVIRONMENT, not by `project=`. ultralytics
     # passes project= straight through as the Comet workspace name, and an
@@ -756,6 +1024,7 @@ def launch(family, dataset, overrides=None, weights=None, name=None,
             'error': err,
             'metrics': metrics,
             'weights': model,
+            'weights_from': model_from,
             'weights_record': weights_record(model),
             'dataset_record': kept,
             'dataset': {'id': ds['id'], 'path': ds['path'],
@@ -767,6 +1036,7 @@ def launch(family, dataset, overrides=None, weights=None, name=None,
             'params': params,
             'params_from': whence,
             'inherited_from': source,
+            'inherited_why': why,
             'command': {'argv': list(sys.argv), 'cwd': os.getcwd(),
                         'python': sys.executable},
             'versions': {'ultralytics': _version(),
@@ -814,6 +1084,296 @@ def _inherited_weights(family):
     if model and (os.sep in model or not model.endswith('.pt')):
         return None
     return model
+
+
+def start_weights(family):
+    """(checkpoint, where it came from, 'promoted'|'inherited'|'base'): what
+    a run of this family starts from when nobody picked weights.
+
+    THE DETECTOR STARTS FROM THE PROMOTED DETECTOR. Its promoted run was a
+    fine-tune -- 25 epochs at lr0 0.002 from the detector before it -- and
+    that is the recipe it now inherits. Started from yolo26x.pt instead, the
+    page ran a fine-tune schedule on COCO weights: a different and badly
+    under-trained run, under a form that said "inherited". The promoted
+    checkpoint is best_models.json's best.weights, relative to the repo (the
+    .pt beside the exported engine, sha-checked in data/engines/SHA256SUMS),
+    and it has to be ON THIS MACHINE: a run that cannot open its start would
+    otherwise fall over in YOLO() after a job had been recorded for it, so a
+    missing one falls back to the old start and says so.
+
+    Never a run's own weights/last.pt: that is a resume, and _inherited_weights
+    refuses it for the same reason.
+    """
+    spec = PROJECTS[family]
+    note = ''
+    if spec.get('start') == 'promoted':
+        rel = promoted_entry(family).get('weights')
+        if isinstance(rel, str) and rel.endswith('.pt'):
+            path = rel if os.path.isabs(rel) else os.path.join(REPO, rel)
+            if os.path.isfile(path):
+                return (path, "the promoted model's checkpoint "
+                              "(best_models.json %s best.weights)"
+                        % (spec['project'],), 'promoted')
+            note = ('the promoted checkpoint %s is not on this machine, so '
+                    % (rel,))
+        else:
+            note = ('best_models.json names no promoted .pt for %s, so '
+                    % (spec['project'],))
+    got = _inherited_weights(family)
+    if got:
+        return got, note + "the inherited run's starting weights", 'inherited'
+    return spec['weights'], note + "the family's base weights", 'base'
+
+
+# ── the ViT leash trainer ───────────────────────────────────────────────────
+# Everything below hands a leash run to tools/detect/train_leash_vit.py. What
+# stays HERE is what the page needs without torch: the recipe, the checks on
+# what was typed into the form, and the command line. The training itself
+# runs in vit_python, which has torch + transformers and not ultralytics.
+
+def vit_dir():
+    """The promoted ViT leash model's directory (best_models.json
+    leash-models best.vit_model, under the training root), or None."""
+    best = promoted_entry('leash')
+    rel = best.get('vit_model') if best.get('trainer') == 'vit' else None
+    if not isinstance(rel, str) or not rel:
+        return None
+    for base in (bd.training_root(), REPO):
+        path = os.path.join(base, rel)
+        if os.path.isfile(os.path.join(path, 'summary.json')):
+            return path
+    return None
+
+
+def _vit_coerce(key, value, kind):
+    """One ViT recipe value, typed and range-checked. The same contract as
+    _coerce: the value came from a web form, and a refusal names the key."""
+    text = str(value).strip()
+    if kind == 'text':
+        if key == 'framing' and text != VIT_FRAMING:
+            raise ValueError('framing is %s, not %r: the dataset holds %s '
+                             'crops only, and %s is what production cuts for '
+                             'this model' % (VIT_FRAMING, value, VIT_FRAMING,
+                                             VIT_FRAMING))
+        return text
+    if kind == 'int':
+        try:
+            got = float(text)
+        except ValueError:
+            raise ValueError('%s is a whole number, not %r' % (key, value))
+        if got != int(got):
+            raise ValueError('%s is a whole number, not %r' % (key, value))
+        got = int(got)
+        low = 0 if key in ('seed', 'unfreeze') else 1
+        if got < low:
+            raise ValueError('%s is at least %d, not %r' % (key, low, value))
+        return got
+    try:
+        got = float(text)
+    except ValueError:
+        raise ValueError('%s is a number, not %r' % (key, value))
+    if got != got or got in (float('inf'), float('-inf')):
+        raise ValueError('%s is a number, not %r' % (key, value))
+    if kind == 'fraction' and not 0.0 <= got < 1.0:
+        raise ValueError('%s is a fraction from 0 to below 1, not %r'
+                         % (key, value))
+    if key == 'layer_decay' and not 0.0 < got <= 1.0:
+        raise ValueError('layer_decay is above 0 and at most 1, not %r'
+                         % (value,))
+    if key in ('lr_head', 'lr_backbone', 'clip') and got <= 0:
+        raise ValueError('%s is above 0, not %r' % (key, value))
+    if got < 0:
+        raise ValueError('%s is not negative, not %r' % (key, value))
+    return got
+
+
+def vit_recipe():
+    """(recipe, summary.json path, summary): the promoted ViT model's own
+    record of how it was trained, as the typed values of VIT_FIELDS.
+
+    Its summary.json carries the recipe twice -- "recipe" (finetune.py's
+    RECIPE_FLAGS) and "args" (the whole command line, where stop_at lives) --
+    and the recipe wins where both have a key. A key the record does not
+    have is an error, not a default: a ViT fine-tune has no library defaults
+    to fall back to, and a value made up here would be a different recipe.
+    """
+    d = vit_dir()
+    if not d:
+        raise SystemExit(
+            'the leash classifier trains with the ViT trainer '
+            '(best_models.json leash-models best.trainer), but no promoted '
+            "ViT model's summary.json was found under the training root "
+            '(best.vit_model) -- there is no recipe to start from')
+    path = os.path.join(d, 'summary.json')
+    try:
+        with open(path) as fh:
+            summary = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise SystemExit('%s is unreadable: %s' % (path, e))
+    raw = dict(summary.get('args') or {})
+    raw.update(summary.get('recipe') or {})
+    # finetune.py: stop_at 0 means "the whole schedule"
+    if not raw.get('stop_at'):
+        raw['stop_at'] = summary.get('stop_at') or raw.get('epochs')
+    out, missing = {}, []
+    for key, kind, _why in VIT_FIELDS:
+        if raw.get(key) is None:
+            missing.append(key)
+            continue
+        try:
+            out[key] = _vit_coerce(key, raw[key], kind)
+        except ValueError as e:
+            raise SystemExit('%s: %s' % (path, e))
+    if missing:
+        raise SystemExit('%s records no %s, so the recipe it was trained '
+                         'with cannot be repeated'
+                         % (path, ', '.join(missing)))
+    return out, path, summary
+
+
+def resolve_vit(overrides=None):
+    """resolve() for the ViT trainer: (params, whence, source, bad), the
+    promoted model's recipe with whatever was asked for now on top."""
+    params, source, _summary = vit_recipe()
+    whence = {k: 'the promoted run' for k in params}
+    kinds = {k: kind for k, kind, _w in VIT_FIELDS}
+    bad = []
+    for key, raw in sorted((overrides or {}).items()):
+        if key not in kinds:
+            bad.append('%s is not a ViT recipe parameter (the recipe is %s)'
+                       % (key, ', '.join(k for k, _t, _w in VIT_FIELDS)))
+            continue
+        try:
+            params[key] = _vit_coerce(key, raw, kinds[key])
+        except ValueError as e:
+            bad.append(str(e))
+            continue
+        whence[key] = 'you'
+    if not bad and params['stop_at'] > params['epochs']:
+        bad.append('stop_at (%d) is past the end of the %d-epoch schedule'
+                   % (params['stop_at'], params['epochs']))
+    return params, whence, source, bad
+
+
+def vit_python():
+    """The interpreter that has torch + transformers: $VIT_PYTHON, or
+    vit_python in the dashboard config. Refused by name when it is missing,
+    because the alternative is this process -- which has ultralytics, and no
+    transformers -- failing on an import an hour into nothing."""
+    got = bd._cfg('vit_python')
+    if not got:
+        raise SystemExit('no vit_python: the ViT leash trainer needs an '
+                         'interpreter with torch + transformers -- set '
+                         '$VIT_PYTHON, or vit_python in '
+                         'tools/dashboard/dashboard.config.json')
+    if not (os.path.isfile(got) and os.access(got, os.X_OK)):
+        raise SystemExit('vit_python is %s, which is not an interpreter on '
+                         'this machine' % (got,))
+    return got
+
+
+def vit_argv(dataset_path, out, params, by=''):
+    """The ViT trainer's command line. One function, so a dry run prints
+    exactly what a real run executes."""
+    return [vit_python(), VIT_TRAINER, '--dataset', dataset_path,
+            '--out', out, '--params-json', json.dumps(params, sort_keys=True),
+            '--by', str(by or '')]
+
+
+def launch_vit(dataset, overrides=None, weights=None, name=None, by='',
+               dry_run=False):
+    """Check everything a ViT leash run needs, then run train_leash_vit.py
+    in vit_python and pass its exit status back.
+
+    THE CHILD WRITES TO THIS PROCESS'S OWN STDOUT. It inherits the file
+    descriptors rather than being piped through here, so its PROGRESS lines
+    land in the job log the moment it prints them, and the job runner's
+    stop -- a signal to the whole process group -- reaches it as well.
+    """
+    if weights:
+        raise SystemExit('--weights is not taken by the ViT trainer: it '
+                         'always starts from the DINOv3 base model in the '
+                         'local Hugging Face cache, and fine-tunes its last '
+                         'blocks. A different start is a different recipe.')
+    ds = find_dataset('leash', dataset, trainer='vit')
+    params, whence, source, bad = resolve_vit(overrides)
+    if bad:
+        for line in bad:
+            print('refused: ' + line, file=sys.stderr)
+        raise SystemExit('nothing was started')
+    try:
+        with open(VIT_TRAINER):
+            pass
+    except OSError:
+        raise SystemExit('the ViT trainer is not here: %s' % (VIT_TRAINER,))
+    name = name or run_name('leash', ds['id'])
+    if not _plain_name(name):
+        raise SystemExit('that is not a run name: %r' % (name,))
+    root = runs_root('leash', 'vit')
+    out = os.path.join(root, name)
+    if os.path.exists(out):
+        raise SystemExit('%s already exists' % (out,))
+    argv = vit_argv(ds['path'], out, params, by=by)
+    print('training leash (ViT) on %s' % (ds['id'],), flush=True)
+    print('  weights   %s (the DINOv3 base, last %d blocks fine-tuned)'
+          % (_vit_model_id(), params['unfreeze']), flush=True)
+    print('  data      %s' % (os.path.join(ds['path'], VIT_FRAMING),),
+          flush=True)
+    print('  run       %s' % (out,), flush=True)
+    print('  inherited %s' % (source,), flush=True)
+    print('            (promoted run)', flush=True)
+    for key in sorted(params):
+        print('  %-14s %-10r %s' % (key, params[key], whence.get(key, '')),
+              flush=True)
+    print('  command   %s' % (' '.join(argv),), flush=True)
+    if dry_run:
+        print('\n--dry-run: nothing was started', flush=True)
+        return {'ok': True, 'dry_run': True, 'params': params,
+                'save_dir': out, 'dataset': ds['id'], 'argv': argv,
+                'trainer': 'vit'}
+    # the project directory, never the run's: the trainer refuses an out
+    # that is already there and not empty, and it is the one that makes it
+    os.makedirs(root, exist_ok=True)
+    # vit_python is run without LD_LIBRARY_PATH: the env's own torch brings
+    # its CUDA libraries, and a system path in front of them loads the wrong
+    # ones
+    env = dict(os.environ)
+    env.pop('LD_LIBRARY_PATH', None)
+    rc = subprocess.call(argv, env=env)
+    print('\n%s: %s' % ('done' if rc == 0 else 'failed (exit %d)' % rc, out),
+          flush=True)
+    return {'ok': rc == 0, 'rc': rc, 'save_dir': out, 'params': params,
+            'dataset': ds['id'], 'trainer': 'vit'}
+
+
+def _vit_model_id(summary=None):
+    try:
+        if summary is None:
+            summary = vit_recipe()[2]
+        return summary.get('model_id') or 'DINOv3'
+    except SystemExit:
+        return 'DINOv3'
+
+
+def show_defaults_vit():
+    """show_defaults() for the ViT trainer, in the shape the page already
+    draws: one field per recipe key, its value and where it came from."""
+    params, source, summary = vit_recipe()
+    model = _vit_model_id(summary)
+    out = {'family': 'leash', 'trainer': 'vit', 'ultralytics': None,
+           'transformers': summary.get('transformers'),
+           'inherited_from': source, 'inherited_why': 'promoted run',
+           'weights': model,
+           'weights_from': ('DINOv3 ViT-L/16 (fine-tune of the last %d '
+                            'blocks), from the local Hugging Face cache'
+                            % (params['unfreeze'],)),
+           'weights_source': 'base',
+           'fields': []}
+    for key, kind, why in VIT_FIELDS:
+        out['fields'].append({'key': key, 'why': why, 'value': params[key],
+                              'default': params[key],
+                              'from': 'the promoted run', 'type': kind})
+    return out
 
 
 def _torch_version():
@@ -894,14 +1454,24 @@ def _keep_dataset_record(bundle, ds):
     return kept
 
 
-def show_defaults(family):
+def show_defaults(family, trainer=None):
     """What the dashboard needs to draw the form, without importing
-    ultralytics: it runs this and reads the JSON."""
+    ultralytics: it runs this and reads the JSON.
+
+    `weights` is the checkpoint a run started now with no weights picked
+    really starts from (start_weights), not the family's base name: the
+    page's "inherited" button says it in its tooltip. `inherited_why` says
+    which rule chose `inherited_from`."""
+    if _trainer(family, trainer) == 'vit':
+        return show_defaults_vit()
     tables = _cfg_tables()
     params, whence, source, _bad = resolve(family, None, tables)
-    out = {'family': family, 'ultralytics': _version(),
+    model, model_from, kind = start_weights(family)
+    out = {'family': family, 'trainer': 'yolo', 'ultralytics': _version(),
            'inherited_from': source,
-           'weights': _inherited_weights(family) or PROJECTS[family]['weights'],
+           'inherited_why': inherited_why(last_args(family)[2], source),
+           'weights': model, 'weights_from': model_from,
+           'weights_source': kind,
            'fields': []}
     for key, why in EDITABLE:
         if key not in tables['defaults']:
@@ -926,8 +1496,14 @@ def main(argv=None):
     ap.add_argument('--set', action='append', default=[], metavar='KEY=VALUE',
                     help='override one parameter; repeatable')
     ap.add_argument('--params-json', help='every override at once, as JSON')
-    ap.add_argument('--weights', help='starting weights (default: whatever '
-                                      'the last run in this project used)')
+    ap.add_argument('--weights', help='starting weights (default: the '
+                                      'promoted detector for dogdet, the '
+                                      'base network the promoted run '
+                                      'started from otherwise; refused by '
+                                      'the ViT trainer)')
+    ap.add_argument('--trainer', choices=TRAINERS,
+                    help="which trainer (default: the one that trained the "
+                         "family's promoted model; only leash has a choice)")
     ap.add_argument('--name', help='the run directory name')
     ap.add_argument('--resume', metavar='RUN',
                     help='continue a run that was stopped, from its own '
@@ -938,8 +1514,10 @@ def main(argv=None):
     ap.add_argument('--dry-run', action='store_true',
                     help='resolve and check everything, start nothing')
     a = ap.parse_args(argv)
+    trainer = _trainer(a.family, a.trainer)
     if a.show_defaults:
-        print(json.dumps(show_defaults(a.family), indent=1, sort_keys=True))
+        print(json.dumps(show_defaults(a.family, trainer), indent=1,
+                         sort_keys=True))
         return 0
     if not a.dataset and not a.resume:
         ap.error('--dataset is required unless --show-defaults or --resume')
@@ -964,11 +1542,14 @@ def main(argv=None):
                              'itself recorded, and epochs trained on two '
                              'different settings would land in one '
                              'results.csv')
+        if a.trainer == 'vit':
+            raise SystemExit('ViT runs cannot be resumed: start a new run')
         resume(a.family, a.resume, by=a.by)
         return 0
-    launch(a.family, a.dataset, overrides=over, weights=a.weights,
-           name=a.name, by=a.by, dry_run=a.dry_run)
-    return 0
+    got = launch(a.family, a.dataset, overrides=over, weights=a.weights,
+                 name=a.name, by=a.by, dry_run=a.dry_run, trainer=trainer)
+    # the ViT trainer is a child process, and its exit status is the run's
+    return int((got or {}).get('rc') or 0)
 
 
 if __name__ == '__main__':

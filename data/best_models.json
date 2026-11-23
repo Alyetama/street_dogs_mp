@@ -10,7 +10,8 @@
     "URLs are NOT stored: they are built from url_template + workspace + the",
     "project name + the experiment key, so this file carries no hardcoded links.",
     "stage/short/emits/key_metric drive the pipeline view: the three projects are one chain, and a stage with best:null stops everything downstream of it.",
-    "A model's 'deployed' flag means the sweep actually runs it right now, which is not the same as being promoted. Only stage 1 is deployed today; the gate and leash classifier are accepted but not yet wired into sweep.py."
+    "A model's 'deployed' flag means the sweep actually runs it right now, which is not the same as being promoted. Only stage 1 is deployed today; the gate and leash classifier are accepted but not yet wired into sweep.py.",
+    "A best entry's 'trainer' says which trainer produced it and so which one the dashboard's Train button runs for that project (tools/detect/train_model.py reads it): 'vit' is tools/detect/train_leash_vit.py with the recipe read from the promoted model's own summary.json (vit_model, under the training root); absent means the YOLO trainer with the recipe from the promoted run's args.yaml. A best entry's 'dataset' is the built dataset id (under the training root) that model was trained on, which the Train page offers first."
   ],
   "workspace": "alyetama",
   "updated_at": "2026-11-17",
@@ -219,6 +220,8 @@
         "key": null,
         "date": "2026-11-17",
         "vit_model": "leash-models/leash_dinov3_pad050_20261117",
+        "trainer": "vit",
+        "dataset": "leash_20261115_bbf19d",
         "imgsz": 448,
         "metrics": {
           "test_v1_balanced_accuracy_t0.5": 0.9163,

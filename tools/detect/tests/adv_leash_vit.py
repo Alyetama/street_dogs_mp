@@ -46,6 +46,9 @@ What has to hold:
       refused before the work list loads; another ViT model is refused
       (model is in a ViT run's protocol); the pinned model resumes; a YOLO
       record still compares crop and imgsz only
+  v18 a smoke fit: read_config and load refuse it by default and open it
+      only with allow_smoke=True (the ViT trainer's own reload check and its
+      tests), and load hands the flag to read_config
 
 Every guard is then broken on purpose in a copy of its source (a mutant) and
 the check that holds it must fail.
@@ -813,6 +816,69 @@ CHECKS = [('v1 rect_pad == the framings script\'s rect', c_rect),
            c_vit_pin)]
 
 
+class _NoModel(Exception):
+    pass
+
+
+def c_smoke_flag():
+    """load() is run up to the point it would fetch the DINOv3 weights (a
+    stand-in transformers module stops it there), so the check needs neither
+    the model nor transformers."""
+    import hashlib
+    import types
+    bad = []
+    d = tempfile.mkdtemp(dir=TMP)
+    with open(os.path.join(d, 'trainable.pt'), 'wb') as fh:
+        fh.write(b'not a model')
+    sha = hashlib.sha256(b'not a model').hexdigest()
+    json.dump({'model_id': LV.MODEL_ID, 'framing': 'pad050', 'res': 448,
+               'args': {'batch': 16}, 'smoke': True, 'state_sha256': sha},
+              open(os.path.join(d, 'config.json'), 'w'))
+    try:
+        LV.read_config(d)
+        bad.append('read_config accepted a smoke fit by default')
+    except ValueError:
+        pass
+    try:
+        if not LV.read_config(d, allow_smoke=True).get('smoke'):
+            bad.append('read_config(allow_smoke=True) lost the smoke flag')
+    except ValueError as e:
+        bad.append(f'read_config(allow_smoke=True) refused: {e}')
+
+    def stop(*a, **k):
+        raise _NoModel()
+
+    fake = types.ModuleType('transformers')
+    fake.AutoModel = types.SimpleNamespace(from_pretrained=stop)
+    saved = sys.modules.get('transformers')
+    sys.modules['transformers'] = fake
+    try:
+        try:
+            LV.load(d, 'cpu')
+            bad.append('load accepted a smoke fit by default')
+        except ValueError:
+            pass
+        except _NoModel:
+            bad.append('load went on to the weights of a smoke fit by '
+                       'default')
+        try:
+            LV.load(d, 'cpu', allow_smoke=True)
+            bad.append('load returned without the weights')
+        except _NoModel:
+            pass
+        except ValueError as e:
+            bad.append(f'load(allow_smoke=True) refused: {e}')
+    finally:
+        if saved is None:
+            sys.modules.pop('transformers', None)
+        else:
+            sys.modules['transformers'] = saved
+    return bad
+
+
+CHECKS.append(('v18 a smoke fit opens only with allow_smoke', c_smoke_flag))
+
+
 # ── mutants: each guard broken in a copy of its source ─────────────────────
 SRC = {'leash_vit': open(leash_vit.__file__).read(),
        'gate_store': open(gate_store.__file__).read()}
@@ -964,6 +1030,17 @@ MUTANTS = [
     ('the write-time drive re-probe removed',
      mutant('gate_store', '            if not _no and bad_drives.get(si):',
             '            if False:', c_run)),
+    ('allow_smoke ignored by read_config',
+     mutant('leash_vit', "    if cfg.get('smoke') and not allow_smoke:",
+            "    if cfg.get('smoke'):", c_smoke_flag)),
+    ('load not handing allow_smoke on',
+     mutant('leash_vit', '    cfg = read_config(model_dir, '
+            'allow_smoke=allow_smoke)', '    cfg = read_config(model_dir)',
+            c_smoke_flag)),
+    ('load opening a smoke fit by default',
+     mutant('leash_vit', "def load(model_dir, device='cuda', "
+            "allow_smoke=False):", "def load(model_dir, device='cuda', "
+            "allow_smoke=True):", c_smoke_flag)),
 ]
 
 
