@@ -56,6 +56,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 BATCHES = os.path.join(REPO, 'data', 'label_batches')
 CATALOG = os.path.join(REPO, 'data', 'catalog.duckdb')
 GATE = os.path.join(REPO, 'data', 'gate', 'gate-*.parquet')
@@ -347,7 +351,7 @@ def plan(args):
                 'i': [p['image_id'] for p in picks]
             }).fetchall())
     for p in picks:
-        root_dir = roots.get(p['drive'])
+        root_dir = photo_moves.root_for(roots, p['drive'], p['cell'])
         p['jpg'] = (os.path.join(root_dir, p['cell'], 'ground_animal_images',
                                  p['image_id'] + '.jpg') if root_dir else '')
         p['captured'] = ts.get(p['image_id'])

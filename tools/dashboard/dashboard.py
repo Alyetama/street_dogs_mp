@@ -58,6 +58,10 @@ import duckdb
 
 REPO = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 CATALOG = os.path.join(REPO, 'tools', 'catalog', 'catalog.py')
 OUT = os.path.join(REPO, 'data', 'dashboard')
 HIST = os.path.join(OUT, 'history.duckdb')
@@ -7902,7 +7906,7 @@ def box_for(name):
     w, h, cell, drive = meta[0]
     if not _CELL_RE.match(str(cell or '')):
         return {'ok': False, 'error': 'unexpected cell'}
-    root = _grid_roots().get(str(drive))
+    root = photo_moves.root_for(_grid_roots(), str(drive), str(cell))
     if not root:
         return {'ok': False, 'error': 'unknown drive %r' % (drive,)}
     path = os.path.join(root, str(cell), 'ground_animal_images', iid + '.jpg')

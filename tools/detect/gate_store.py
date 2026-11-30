@@ -62,6 +62,10 @@ import sys
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 
 # One row per stage. `feeds_on` is the whole difference between them: the gate
 # judges every detection, the leash model judges only what the gate called a
@@ -933,7 +937,9 @@ class DriveLanes:
             mine = [job for job in self.shards[si] if job[2] == drive]
             if win > 1 and root and mine:
                 from sweep import disk_ordered
-                items = (((si, j), frame_path(root, j[1], j[0]))
+                items = (((si, j), frame_path(
+                    photo_moves.root_for(self.roots, drive, j[1]) or root,
+                    j[1], j[0]))
                          for j in mine)
                 for meta, _ in disk_ordered(items, win, stop=self.stop):
                     yield meta
@@ -956,7 +962,7 @@ class DriveLanes:
                 while not self.slots.acquire(timeout=1.0):
                     if self.stop.is_set():
                         return
-                root = self.roots.get(drive)
+                root = photo_moves.root_for(self.roots, drive, cell)
                 raw, err = None, ''
                 if not root:
                     err = 'no_root'

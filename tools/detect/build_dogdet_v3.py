@@ -55,6 +55,10 @@ import shutil
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 def _training_root():
     """The training repo. Env first, then the dashboard's own config -- the
     same answer gate_control resolves the promoted weights against -- so this
@@ -547,7 +551,7 @@ def main(argv=None):
         if seq.get(iid) in test['seqs']:
             skipped['test_sequence'] = skipped.get('test_sequence', 0) + 1
             continue
-        src = os.path.join(roots.get(drive, ''), cell,
+        src = os.path.join(photo_moves.root_for(roots, drive, cell) or '', cell,
                            'ground_animal_images', f'{iid}.jpg')
         if not os.path.exists(src):
             skipped['no_file'] += 1

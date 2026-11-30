@@ -37,6 +37,10 @@ from status import StatusWriter, read_status, store_gen  # noqa: E402
 
 REPO = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 # Live preview crops land under the dashboard's static dir, so the existing
 # file server serves them at /recent_crops/<name> with no new plumbing.
 CROP_DIR = os.path.join(REPO, 'data', 'dashboard', 'recent_crops')
@@ -933,7 +937,9 @@ def cmd_run(args):
     def lane_work(drive, items):
         """Yield (meta, path) in strict positional order for this lane."""
         for pr, ids, shards in items:
-            base = os.path.join(pr['root'], pr['cell'], 'ground_animal_images')
+            base = os.path.join(
+                photo_moves.root_for({pr['drive']: pr['root']}, pr['drive'],
+                                     pr['cell']), pr['cell'], 'ground_animal_images')
             for sidx, st, en, committed in shards:
                 key = (pr['cell'], pr['drive'], sidx)
                 have = set()

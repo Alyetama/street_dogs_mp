@@ -43,6 +43,10 @@ import threading
 import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 sys.path.insert(0, os.path.join(REPO, 'tools', 'detect'))
 sys.path.insert(0, os.path.join(REPO, 'tools', 'dashboard'))
 import fn_audit as fa                                          # noqa: E402
@@ -410,7 +414,7 @@ def _cut_one(cand, roots, ctx, into=None, force=False):
     # into, so every file in it was cut from this pool's boxes.
     if os.path.exists(dst) and not force:
         return True
-    root = roots.get(cand['drive'])
+    root = photo_moves.root_for(roots, cand['drive'], cand['cell'])
     if not root:
         return False
     src = os.path.join(root, cand['cell'], 'ground_animal_images',

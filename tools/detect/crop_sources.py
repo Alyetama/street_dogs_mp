@@ -74,6 +74,10 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+# 2026 drive reorganization: cells moved to new drives (tools/photo_moves.py)
+if os.path.join(REPO, 'tools') not in sys.path:
+    sys.path.append(os.path.join(REPO, 'tools'))
+import photo_moves  # noqa: E402
 sys.path.insert(0, HERE)
 
 HUMAN_SOURCES = frozenset({'ls_box', 'hard_negative', 'hard_positive',
@@ -431,7 +435,7 @@ def frames_for(image_ids, detect_root, con=None):
 
 
 def frame_path(roots, cell, drive, image_id):
-    r = roots.get(drive)
+    r = photo_moves.root_for(roots, drive, cell)
     if not r or not cell:
         return None
     return os.path.join(r, cell, 'ground_animal_images', '%s.jpg' % image_id)
