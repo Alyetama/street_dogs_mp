@@ -23,7 +23,15 @@ label store and a zip of all of them.
       export route is admin-only; the nav is drawn for a member and nobody
       signed out; the source watcher restarts on annotations_export.py
   e5  AUTH. Over real HTTP through the real gate, signed out, the page is a
-      302 to /login and the CSV and zip routes give no data
+      302 to /login and the CSV, zip and sweep-file routes give no data
+  e6  MODEL RESULTS APART. The page has a "Human annotations" section and a
+      "Model sweep results" section, in that order, each tagged (people /
+      models), with a divider between them; the sweep file is offered only
+      when it is built, is streamed with an attachment name, and is a 404
+      when it is not there; opening the page never builds it in-request
+  e7  SAME COUNT AS THE MAP. When the built sweep file and the map's dog
+      layer were made from the same stores (same signature), the file's
+      located rows are the map's dog total
 
 Every live ledger is fingerprinted before and compared after: the export
 only reads.
@@ -237,9 +245,14 @@ try:
         out['body'] = h.wfile.getvalue()
         return out
 
+    import sweep_export as se
+    kicked = []
+    se_saved = (se.OUT_DIR, se.kick)
+    se.OUT_DIR = os.path.join(tmp, 'exports')
+    se.kick = lambda *a, **k: kicked.append(1) or 'current'
     page = get('/export')
     check('e4b a member gets the page, with a download for every store',
-          page['status'] == [200] and b'Export annotations' in page['body']
+          page['status'] == [200] and b'Human annotations' in page['body']
           and all(('/export/csv?store=%s' % s[0]).encode() in page['body']
                   for s in ae.STORES), (page['status'], page['errors']))
     for sid in ('review_verdicts', 'frame_boxes'):
@@ -260,6 +273,41 @@ try:
         r = get(bad)
         check('e4e %s is a 404' % bad, r['errors'] == [404]
               and not r['status'], (r['status'], r['errors']))
+    # ── e6: the model section, on a temp exports dir ───────────────────
+    body = page['body']
+    hi = body.find(b'Human annotations')
+    sp = body.find(b'<hr class="split">')
+    mo = body.find(b'Model sweep results')
+    check('e6a human section, divider, model section, in that order, each '
+          'tagged', 0 <= hi < sp < mo and b'tag human">people' in body
+          and b'tag model">models' in body, (hi, sp, mo))
+    check('e6b with no sweep file built, the page offers no sweep download '
+          'and opening it asked for a background build, never built inline',
+          b'/export/sweep/counted_dogs.csv.gz' not in body and kicked
+          and not os.path.exists(se.paths()['csv']), kicked)
+    r = get('/export/sweep/counted_dogs.csv.gz')
+    check('e6c the sweep file is a 404 when it is not built',
+          r['errors'] == [404] and not r['status'], r)
+    sp_ = se.paths()
+    os.makedirs(sp_['dir'], exist_ok=True)
+    import gzip
+    payload = gzip.compress(b'image_id,det_idx\n1,0\n')
+    with open(sp_['csv'], 'wb') as fh:
+        fh.write(payload)
+    with open(sp_['meta'], 'w') as fh:
+        json.dump({'sig': 'x', 'built_at': '2026-01-01 00:00', 'rows': 1,
+                   'built_ts': 1}, fh)
+    page2 = get('/export')['body']
+    check('e6d once built, the page offers the sweep download',
+          b'href="/export/sweep/counted_dogs.csv.gz"' in page2
+          and b'1 rows' in page2, page2[page2.find(b'Counted dogs'):][:400])
+    r = get('/export/sweep/counted_dogs.csv.gz')
+    cd = r['headers'].get('Content-Disposition', '')
+    check('e6e the sweep file streams whole, as a gzip attachment',
+          r['status'] == [200] and r['body'] == payload
+          and r['headers'].get('Content-Type') == 'application/gzip'
+          and 'attachment' in cd and cd.endswith('.csv.gz"'), (r['status'], cd))
+
     BH = dash.BoardHandler
     check('e4f no export route is admin-only', not any(
         p.startswith('/export') for p in BH.ADMIN_GET | BH.ADMIN_POST))
@@ -269,8 +317,13 @@ try:
           and dash.render_export_nav(None) == '', nav)
     src = open(os.path.join(DASH, 'dashboard.py')).read()
     at = src.find("for _m in ('audit.py'")
-    check('e4h the source watcher restarts on annotations_export.py',
-          at >= 0 and 'annotations_export.py' in src[at:at + 300])
+    check('e4h the source watcher restarts on annotations_export.py and '
+          'sweep_export.py', at >= 0
+          and 'annotations_export.py' in src[at:at + 320]
+          and 'sweep_export.py' in src[at:at + 320], src[at:at + 320])
+    lp = src.find('def loop():')
+    check('e6f the hourly loop asks for a sweep-file rebuild',
+          lp >= 0 and 'sw.kick()' in src[lp:lp + 700], src[lp:lp + 700])
 
     # ── e5: the real gate, over HTTP ─────────────────────────────────────
     class Quiet(dash.BoardHandler):
@@ -297,11 +350,32 @@ try:
     check('e5a signed out, /export is a redirect to the login page',
           st == 302 and hd.get('Location', '').startswith('/login'),
           (st, hd.get('Location')))
-    for path in ('/export/csv?store=review_verdicts', '/export/all.zip'):
+    for path in ('/export/csv?store=review_verdicts', '/export/all.zip',
+                 '/export/sweep/counted_dogs.csv.gz'):
         st, hd, body = http(path)
         check('e5b signed out, %s gives no data' % path,
               st in (302, 401, 404) and b'image_id' not in body
-              and not body.startswith(b'PK'), (st, body[:80]))
+              and not body.startswith(b'PK')
+              and not body.startswith(b'\x1f\x8b'), (st, body[:80]))
+    se.OUT_DIR, se.kick = se_saved
+
+    # ── e7: the live sweep file, against the map ────────────────────────
+    meta = se._read_json(se.paths()['meta'])
+    try:
+        with open(os.path.join(REPO, 'data', 'dashboard',
+                               'map_layer_dogs.json')) as fh:
+            mapd = json.load(fh)
+    except (OSError, ValueError):
+        mapd = None
+    if meta and mapd and meta.get('sig') == mapd.get('sig'):
+        check('e7 the sweep file\'s located dogs are the map\'s dog total',
+              meta.get('located') == mapd.get('total')
+              and meta.get('rows') - meta.get('located')
+              == mapd.get('unlocated'),
+              (meta.get('located'), meta.get('rows'), mapd.get('total'),
+               mapd.get('unlocated')))
+    else:
+        print('SKIP e7: no live sweep file built from the map\'s stores')
 finally:
     if srv is not None:
         srv.shutdown()

@@ -375,9 +375,54 @@ def summary():
 
 # ── the page ───────────────────────────────────────────────────────────────
 
-def page_html(account=('', '')):
+def _bytes(n):
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if n < 1024 or unit == 'GB':
+            return ('%d %s' % (n, unit)) if unit == 'B' \
+                else ('%.1f %s' % (n, unit))
+        n /= 1024.0
+
+
+def sweep_items(st):
+    """The model-results section's rows, from sweep_export.status()."""
+    import html
+    st = st or {}
+    what = ('One row per dog the dashboard counts &mdash; the map&rsquo;s '
+            'rule: gate p_dog &ge; 0.5, duplicate boxes and boxes under the '
+            'detector&rsquo;s count floor removed. Detector box and '
+            'confidence, gate score, leash call and score, location.')
+    if st.get('ready'):
+        n = st.get('rows') or 0
+        count = '%s rows &middot; %s<br><span class="when">built %s</span>' % (
+            '{:,}'.format(n), _bytes(st.get('bytes') or 0),
+            html.escape(str(st.get('built_at') or '')))
+        btn = ('<a class="btn" href="/export/sweep/counted_dogs.csv.gz" '
+               'download>Download CSV.gz</a>')
+    else:
+        count = '<span class="when">not built yet</span>'
+        btn = '<span class="btn off">Download CSV.gz</span>'
+    notes = []
+    if st.get('building'):
+        notes.append('Rebuilding now with the latest sweep results &mdash; '
+                     'this takes a few minutes. Reload the page to see it.')
+    elif st.get('stale') and st.get('ready'):
+        notes.append('The sweep has new results since this file was built; '
+                     'a rebuild has been started.')
+    if st.get('error'):
+        notes.append('Cannot rebuild right now: %s.'
+                     % html.escape(str(st['error'])))
+    if st.get('last_failure'):
+        notes.append('The last rebuild failed (%s).'
+                     % html.escape(str(st['last_failure'])[:160]))
+    note = ''.join('<span class="state">%s</span>' % s for s in notes)
+    return ('<li><div class="what"><b>Counted dogs</b><span>%s</span>%s</div>'
+            '<div class="n">%s</div>%s</li>' % (what, note, count, btn))
+
+
+def page_html(account=('', ''), sweep=None):
     """The Export page: one line per store, its row count, and its download.
-    Counted at request time, so the numbers are the files the buttons give."""
+    Counted at request time, so the numbers are the files the buttons give.
+    `sweep` is sweep_export.status(); the model section says what it says."""
     import html
     items = []
     for s in summary():
@@ -394,7 +439,8 @@ def page_html(account=('', '')):
             '<li><div class="what"><b>%s</b><span>%s</span></div>'
             '<div class="n">%s</div>%s</li>'
             % (html.escape(s['title']), html.escape(s['what']), count, btn))
-    out = EXPORT_HTML.replace('__ITEMS__', '\n'.join(items))
+    out = EXPORT_HTML.replace('__ITEMS__', '\n'.join(items)) \
+        .replace('__SWEEP__', sweep_items(sweep))
     for key, value in (('__ACCTCSS__', account[0]),
                        ('__ACCOUNT__', account[1])):
         out = out.replace(key, value)
@@ -444,23 +490,52 @@ li:first-child{border-top:0}
   font-weight:600}
 .bar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 12px}
 .note{color:var(--dim);font-size:12.5px;margin-top:14px;max-width:78ch}
+.sec{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:0 0 4px}
+.sec h2{font-size:15px;font-weight:640;letter-spacing:-.2px}
+.tag{font:600 10.5px var(--num);letter-spacing:.06em;text-transform:uppercase;
+  border-radius:5px;padding:2px 7px;border:1px solid}
+.tag.human{color:#7fc8a0;border-color:rgba(127,200,160,.45)}
+.tag.model{color:#8fb3e8;border-color:rgba(143,179,232,.45)}
+.lede{color:var(--mut);font-size:12.5px;margin:0 0 10px;max-width:78ch}
+.split{border:0;border-top:1px solid rgba(130,140,150,.28);margin:30px 0 24px}
+.model ul{border-color:rgba(143,179,232,.25)}
+.when{color:var(--dim);font-size:11.5px}
+.state{display:block;color:var(--acc);font-size:12px;margin-top:3px}
 @media (max-width:620px){li{flex-wrap:wrap}.what{flex-basis:100%}}
 </style></head><body>
 <header>
   <div>
-    <h1>Export annotations</h1>
-    <p class="sub">Every label a person gave on this dashboard, as CSV. Each
-    item appears once, with its current label: an answer that was later
-    changed or withdrawn is left out.</p>
+    <h1>Export</h1>
+    <p class="sub">What people labelled, and what the models found, as CSV.
+    The two are kept apart: nothing in the first section is a model&rsquo;s
+    output, and nothing in the second was checked by a person.</p>
   </div>
   <div class="hdrend"><a class="back" href="/">&larr; dashboard</a>__ACCOUNT__</div>
 </header>
 <main>
-  <div class="bar"><a class="btn all" href="/export/all.zip" download>Download
-  all (.zip)</a></div>
-  <ul>
+  <section class="human" aria-labelledby="h-human">
+    <div class="sec"><h2 id="h-human">Human annotations</h2>
+      <span class="tag human">people</span></div>
+    <p class="lede">Every label a person gave on this dashboard. Each item
+    appears once, with its current label: an answer that was later changed
+    or withdrawn is left out.</p>
+    <div class="bar"><a class="btn all" href="/export/all.zip" download>Download
+    all annotations (.zip)</a></div>
+    <ul>
 __ITEMS__
-  </ul>
+    </ul>
+  </section>
+  <hr class="split">
+  <section class="model" aria-labelledby="h-model">
+    <div class="sec"><h2 id="h-model">Model sweep results</h2>
+      <span class="tag model">models</span></div>
+    <p class="lede">What the detector, the gate and the leash classifier found
+    across the whole sweep. Model output, not labels: no person checked these
+    rows. Built in the background whenever the sweep changes.</p>
+    <ul>
+__SWEEP__
+    </ul>
+  </section>
   <p class="note">Times are UTC. Image ids are 15&ndash;17 digits: Excel rounds
   numbers that long, so import the <code>image_id</code> column as text
   there. Boxes are in the full frame&rsquo;s pixels.</p>

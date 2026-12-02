@@ -12246,6 +12246,37 @@ class BoardHandler(SimpleHTTPRequestHandler):
         # people gave, as CSV. The store is chosen from a fixed list by id --
         # nothing the client sends is joined onto a path -- and the files
         # name no path on this machine (annotations_export.py).
+        if _p == '/export/sweep/counted_dogs.csv.gz':
+            # The prebuilt file, streamed: it is hundreds of MB, and is never
+            # built on this request (sweep_export.kick runs the build in its
+            # own process). A fixed name -- nothing from the client reaches
+            # a path.
+            sw = _sweep_export()
+            f = sw.paths()['csv'] if sw is not None else None
+            try:
+                fh = open(f, 'rb') if f else None
+            except OSError:
+                fh = None
+            if fh is None:
+                self.send_error(404)
+                return
+            with fh:
+                size = os.fstat(fh.fileno()).st_size
+                day = time.strftime('%Y%m%d', time.localtime(
+                    os.fstat(fh.fileno()).st_mtime))
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/gzip')
+                self.send_header('Content-Length', str(size))
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Disposition',
+                                 'attachment; filename="street_dogs_sweep_'
+                                 'counted_dogs_%s.csv.gz"' % day)
+                self.end_headers()
+                try:
+                    shutil.copyfileobj(fh, self.wfile, 1 << 20)
+                except (BrokenPipeError, ConnectionResetError):
+                    self.close_connection = True
+            return
         if _p in ('/export', '/export/csv', '/export/all.zip'):
             x = _export_page()
             if x is None:
@@ -12253,8 +12284,19 @@ class BoardHandler(SimpleHTTPRequestHandler):
                 return
             try:
                 if _p == '/export':
-                    body = x.page_html(account=account_strip(self.session)) \
-                        .encode('utf-8')
+                    # the model section: start a rebuild if the sweep moved
+                    # (never waits for it), then say what there is
+                    sw, sweep = _sweep_export(), None
+                    if sw is not None:
+                        try:
+                            sw.kick()
+                            sweep = sw.status()
+                        except Exception as e:   # noqa: BLE001 - a section
+                            sweep = {'error': type(e).__name__}
+                    else:
+                        sweep = {'error': 'the sweep export would not load'}
+                    body = x.page_html(account=account_strip(self.session),
+                                       sweep=sweep).encode('utf-8')
                     ctype, fname = 'text/html; charset=utf-8', None
                 elif _p == '/export/all.zip':
                     fname, body = x.export_all()
@@ -13439,7 +13481,7 @@ def serve(args):
     # server is a lock somebody believes they changed and did not.
     for _m in ('audit.py', 'datasets.py', 'llm_page.py', 'auth.py',
                'accounts.py', 'annotate_page.py', 'duel_page.py',
-               'annotations_export.py'):
+               'annotations_export.py', 'sweep_export.py'):
         _q = os.path.join(_src_dir, _m)
         if os.path.exists(_q):
             _watched.add(_q)
@@ -13474,6 +13516,12 @@ def serve(args):
         while True:
             time.sleep(args.interval)
             _reexec_if_stale()
+            try:
+                sw = _sweep_export()
+                if sw is not None:
+                    sw.kick()
+            except Exception as e:        # noqa: BLE001 - never the loop
+                print('sweep export kick failed: %s' % (e,), file=sys.stderr)
             _do_build(
                 argparse.Namespace(db=args.db,
                                    no_refresh=False,
@@ -13558,6 +13606,7 @@ _EXPLORE = {'tried': False, 'mod': None}
 _ANNOTATE = {'tried': False, 'mod': None}
 _DUEL = {'tried': False, 'mod': None}
 _EXPORT = {'tried': False, 'mod': None}
+_SWEEP_EXPORT = {'tried': False, 'mod': None}
 
 
 def _train_page():
@@ -13636,6 +13685,22 @@ def _export_page():
             sys.stderr.write('export page unavailable: %s\n' % (e,))
             _EXPORT['mod'] = None
     return _EXPORT['mod']
+
+
+def _sweep_export():
+    """The Export page's model section (sweep_export.py), imported once and
+    only when asked for. None when it will not import: the page then says the
+    model results are unavailable and the human labels still export."""
+    if not _SWEEP_EXPORT['tried']:
+        _SWEEP_EXPORT['tried'] = True
+        try:
+            sys.path.insert(0, os.path.join(REPO, 'tools', 'dashboard'))
+            import sweep_export as _s
+            _SWEEP_EXPORT['mod'] = _s
+        except Exception as e:            # noqa: BLE001 - a page, not the gate
+            sys.stderr.write('sweep export unavailable: %s\n' % (e,))
+            _SWEEP_EXPORT['mod'] = None
+    return _SWEEP_EXPORT['mod']
 
 
 def _jobs():
