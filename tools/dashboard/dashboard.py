@@ -12241,6 +12241,49 @@ class BoardHandler(SimpleHTTPRequestHandler):
         if _p.startswith('/api/annotate/') or _p == '/annotate/frame.jpg':
             if self._annotate_get(_p):
                 return
+        # ── Export ───────────────────────────────────────────────────────
+        # Every signed-in account (user decision, 2026-12-02): the labels
+        # people gave, as CSV. The store is chosen from a fixed list by id --
+        # nothing the client sends is joined onto a path -- and the files
+        # name no path on this machine (annotations_export.py).
+        if _p in ('/export', '/export/csv', '/export/all.zip'):
+            x = _export_page()
+            if x is None:
+                self.send_error(503, 'the export page would not load')
+                return
+            try:
+                if _p == '/export':
+                    body = x.page_html(account=account_strip(self.session)) \
+                        .encode('utf-8')
+                    ctype, fname = 'text/html; charset=utf-8', None
+                elif _p == '/export/all.zip':
+                    fname, body = x.export_all()
+                    ctype = 'application/zip'
+                else:
+                    store = parse_qs(urlparse(self.path).query) \
+                        .get('store', [''])[0]
+                    try:
+                        fname, body = x.export(store)
+                    except KeyError:
+                        self.send_error(404)
+                        return
+                    ctype = 'text/csv; charset=utf-8'
+            except Exception as e:        # noqa: BLE001 - a page, not a 500
+                sys.stderr.write('export failed: %s: %s\n'
+                                 % (type(e).__name__, e))
+                self.send_error(500, 'the export failed (%s)'
+                                % type(e).__name__)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            if fname:
+                self.send_header('Content-Disposition',
+                                 'attachment; filename="%s"' % fname)
+            self.end_headers()
+            self.wfile.write(body)
+            return
         # ── Duel ─────────────────────────────────────────────────────────
         # Every signed-in account, like Annotate: judging a box is
         # annotating, and the answer is signed with the session's name.
@@ -12691,6 +12734,7 @@ class BoardHandler(SimpleHTTPRequestHandler):
             lambda: (render_explore_nav(getattr(self, 'session', None))
                      + render_annotate_nav(getattr(self, 'session', None))
                      + render_duel_nav(getattr(self, 'session', None))
+                     + render_export_nav(getattr(self, 'session', None))
                      + render_datasets_nav(getattr(self, 'session', None))
                      + render_train_nav(getattr(self, 'session', None))
                      + render_account_nav(getattr(self, 'session', None))))
@@ -13394,7 +13438,8 @@ def serve(args):
     # own: an edit to the gate that sits invisible behind a healthy-looking
     # server is a lock somebody believes they changed and did not.
     for _m in ('audit.py', 'datasets.py', 'llm_page.py', 'auth.py',
-               'accounts.py', 'annotate_page.py', 'duel_page.py'):
+               'accounts.py', 'annotate_page.py', 'duel_page.py',
+               'annotations_export.py'):
         _q = os.path.join(_src_dir, _m)
         if os.path.exists(_q):
             _watched.add(_q)
@@ -13512,6 +13557,7 @@ _JOBS = {'mod': None, 'tried': False}
 _EXPLORE = {'tried': False, 'mod': None}
 _ANNOTATE = {'tried': False, 'mod': None}
 _DUEL = {'tried': False, 'mod': None}
+_EXPORT = {'tried': False, 'mod': None}
 
 
 def _train_page():
@@ -13575,6 +13621,21 @@ def _duel_page():
             sys.stderr.write('duel page unavailable: %s\n' % (e,))
             _DUEL['mod'] = None
     return _DUEL['mod']
+
+
+def _export_page():
+    """The Export page (annotations_export.py), imported once and only when
+    asked for -- a dashboard that cannot import it still serves the rest."""
+    if not _EXPORT['tried']:
+        _EXPORT['tried'] = True
+        try:
+            sys.path.insert(0, os.path.join(REPO, 'tools', 'dashboard'))
+            import annotations_export as _x
+            _EXPORT['mod'] = _x
+        except Exception as e:            # noqa: BLE001 - a page, not the gate
+            sys.stderr.write('export page unavailable: %s\n' % (e,))
+            _EXPORT['mod'] = None
+    return _EXPORT['mod']
 
 
 def _jobs():
@@ -13949,6 +14010,16 @@ def render_duel_nav(session):
     return ('<a class="hnav" href="/duel" title="Two detectors disagree '
             '\u2014 say, blind, whether each box holds a dog">'
             '<span class="hnf">&#9878;</span>Duel</a>')
+
+
+def render_export_nav(session):
+    """The way to the Export page, for the action row. Everyone with a
+    session (user decision, 2026-12-02), like Annotate and Duel."""
+    if not session:
+        return ''
+    return ('<a class="hnav" href="/export" title="Download every label '
+            'people gave here, as CSV">'
+            '<span class="hnf">&#8615;</span>Export</a>')
 
 
 def render_account_nav(session):
