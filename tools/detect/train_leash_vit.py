@@ -144,6 +144,14 @@ import numpy as np                        # noqa: E402
 from PIL import Image, ImageEnhance       # noqa: E402
 
 LABELS = {'leashed': 1, 'unleashed': 0}
+# ONE TRAINER, TWO CROP FAMILIES (--family). The network, the recipe's
+# meaning and every check are the same; what differs is which two labels of
+# crops.jsonl are read and which of them is the 1 the model's p is the
+# probability of. The dog-bin gate is `dogbin`: p = P(dog). The family is
+# written into config.json (leash_vit.family_of), and gate_store runs a
+# model only at its own family's stage.
+FAMILY_LABELS = {'leash': LABELS, 'dogbin': {'dog': 1, 'not_dog': 0}}
+FAMILY_PROJECT = {'leash': 'leash-models', 'dogbin': 'dog-bin'}
 SPLITS = ('train', 'val')
 # finetune.py's final-fit tag in every seed, [seed, tag, epoch(, item)]
 TAG = 99
@@ -180,7 +188,11 @@ RUNTIME_KEYS = {'fold', 'final', 'check_final', 'device', 'workers',
                 'io_threads', 'threads', 'mem_frac', 'out', 'eval_batch',
                 'selfcheck_n', 'skip_if_done', 'stop_at', 'dataset',
                 'holdout_val', 'smoke', 'by', 'params_json', 'set',
-                'allow_unchecked_parity'}
+                'allow_unchecked_parity',
+                # WHAT is learned, not how: recorded beside the recipe
+                # (config.family), so a leash recipe still compares equal to
+                # the promoted leash model's own record of it
+                'family', 'min_free_gib'}
 MIN_FREE_GIB = 8          # the fit peaked at 4.1 GiB; the rest is headroom
 RELOAD_TOL = 2e-3         # finetune.py check_final's bf16 tolerance
 OOM_CFG = {'mem_frac': None, 'wait': 10.0, 'cap_tries': 3}
@@ -395,21 +407,39 @@ def dataset_reserves(dataset):
     return ids, seqs
 
 
-def load_items(dataset, framing):
+def dataset_family(dataset):
+    """The crop family a dataset's bundle says it is, or None when it has
+    no readable bundle manifest (a hand-made fixture)."""
+    try:
+        with open(os.path.join(dataset, 'bundle', 'manifest.json')) as fh:
+            return json.load(fh).get('family')
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def load_items(dataset, framing, family='leash'):
     """-> (items, skipped {reason: n}). Items in (split, label, uid) order,
-    each {uid, label, y, split, group, frame_path, box, path}."""
+    each {uid, label, y, split, group, frame_path, box, path}. `family`
+    names the two labels read (FAMILY_LABELS); a dataset whose bundle says
+    it is another family's is refused -- a dog-bin set read as leash has no
+    row with a leash label, and would only say "nothing to train on"."""
+    labels = FAMILY_LABELS[family]
+    built_as = dataset_family(dataset)
+    if built_as and built_as != family:
+        raise SystemExit('%s is a %s dataset, and this is a --family %s fit'
+                         % (dataset, built_as, family))
     fdir = os.path.join(dataset, framing)
     if not os.path.isdir(fdir):
         raise SystemExit('%s: rebuild the dataset: it has no %s crops (or '
-                         'add them: build_dataset.py --family leash '
+                         'add them: build_dataset.py --family %s '
                          '--add-framing %s --dataset %s)'
-                         % (dataset, framing, framing,
+                         % (dataset, framing, family, framing,
                             os.path.basename(dataset)))
     no = framing_refusal(dataset, framing)
     if no:
         raise SystemExit('%s -- cut them again: build_dataset.py --family '
-                         'leash --add-framing %s --dataset %s --force'
-                         % (no, framing, os.path.basename(dataset)))
+                         '%s --add-framing %s --dataset %s --force'
+                         % (no, family, framing, os.path.basename(dataset)))
     reserved_ids, reserved_seqs = dataset_reserves(dataset)
     items, skipped, seen, leaked = [], {}, set(), []
 
@@ -425,7 +455,7 @@ def load_items(dataset, framing):
             if split not in SPLITS:
                 skip('split %s' % (split,))
                 continue
-            if label not in LABELS:
+            if label not in labels:
                 skip('label %s' % (label,))
                 continue
             if not uid or os.sep in str(uid):
@@ -441,7 +471,7 @@ def load_items(dataset, framing):
                 leaked.append(uid)
                 continue
             items.append({
-                'uid': uid, 'label': label, 'y': LABELS[label],
+                'uid': uid, 'label': label, 'y': labels[label],
                 'split': split, 'group': r.get('group') or r.get('sequence'),
                 'frame_path': (r.get('frame') or {}).get('path'),
                 'box': [float(v) for v in r.get('box') or ()] or None,
@@ -746,14 +776,16 @@ def with_oom_retry(torch, fn, what, on_oom=None, tries=60):
     raise SystemExit('GPU never freed up (%s)' % (what,))
 
 
-def gpu_refusal(free, total):
-    """'' or why a run must not start on a card this full."""
-    if free >= MIN_FREE_GIB * 2 ** 30:
+def gpu_refusal(free, total, need=MIN_FREE_GIB):
+    """'' or why a run must not start on a card this full. `need` GiB
+    free (--min-free-gib, default MIN_FREE_GIB): lowered on purpose when
+    the card is shared with a job that cannot be stopped."""
+    if free >= need * 2 ** 30:
         return ''
-    return ('the GPU has %.1f GiB free of %.1f; a ViT leash fit needs %d GiB '
+    return ('the GPU has %.1f GiB free of %.1f; a ViT fit needs %g GiB '
             'free -- something else is using the card (a gate_store run, '
             'another training job): stop it or wait, then start again'
-            % (free / 2 ** 30, total / 2 ** 30, MIN_FREE_GIB))
+            % (free / 2 ** 30, total / 2 ** 30, need))
 
 
 # ── predictions, the way production makes them ──────────────────────────────
@@ -1024,8 +1056,16 @@ def build_parser():
         description=__doc__.split('\n')[0],
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--dataset', required=True,
-                    help='a built leash dataset with <framing>/ crops: its '
-                         'directory, or its id under the training root')
+                    help='a built crop dataset of --family with <framing>/ '
+                         'crops: its directory, or its id under the '
+                         'training root')
+    ap.add_argument('--family', default='leash', choices=sorted(FAMILY_LABELS),
+                    help='which crop model: leash (leashed against '
+                         'unleashed, the default) or dogbin (the gate: dog '
+                         'against not_dog)')
+    ap.add_argument('--min-free-gib', type=float, default=MIN_FREE_GIB,
+                    help='refuse to start with less GPU memory free than '
+                         'this (default %d)' % MIN_FREE_GIB)
     ap.add_argument('--out', required=True,
                     help='the run directory; must not exist, or be empty')
     ap.add_argument('--params-json', default='',
@@ -1090,11 +1130,12 @@ def main(argv=None):
     if no:
         raise SystemExit(no)
     dataset = resolve_dataset(a.dataset)
-    items, skipped = load_items(dataset, recipe['framing'])
+    items, skipped = load_items(dataset, recipe['framing'], a.family)
     y, tr, iv = splits(items, a.holdout_val, recipe['limit'])
     if not len(tr) or y[tr].min() == y[tr].max():
-        raise SystemExit('%s: training needs both leashed and unleashed '
-                         'crops (%d to train on)' % (dataset, len(tr)))
+        raise SystemExit('%s: training needs both %s crops (%d to train on)'
+                         % (dataset, ' and '.join(FAMILY_LABELS[a.family]),
+                            len(tr)))
     if a.holdout_val and not len(iv):
         raise SystemExit('%s: --holdout-val, and the dataset has no val '
                          'crops' % (dataset,))
@@ -1105,12 +1146,12 @@ def main(argv=None):
         import torch
         import transformers               # noqa: F401 - checked, used later
     except ImportError as e:
-        raise SystemExit('vit_python %s has no %s: the ViT leash trainer '
+        raise SystemExit('vit_python %s has no %s: the ViT crop trainer '
                          'needs an interpreter with torch + transformers '
                          '(vit_python in tools/dashboard/dashboard.config.json)'
                          % (sys.executable, e.name or e))
     if not str(a.device).startswith('cuda'):
-        raise SystemExit('the ViT leash model trains and is validated on '
+        raise SystemExit('a ViT crop model trains and is validated on '
                          'cuda (bf16); --device %s is not cuda' % (a.device,))
     if not torch.cuda.is_available():
         raise SystemExit('no CUDA GPU is available to this process')
@@ -1119,7 +1160,7 @@ def main(argv=None):
         # set_per_process_memory_fraction wants the card's number
         dev = torch.device('cuda', torch.cuda.current_device())
     free, total = torch.cuda.mem_get_info(dev)
-    no = gpu_refusal(free, total)
+    no = gpu_refusal(free, total, a.min_free_gib)
     if no:
         raise SystemExit(no)
 
@@ -1131,7 +1172,8 @@ def main(argv=None):
                 device=a.device, mem_frac=a.mem_frac, workers=a.workers,
                 io_threads=a.io_threads, threads=a.threads,
                 selfcheck_n=a.selfcheck_n, by=a.by,
-                allow_unchecked_parity=bool(a.allow_unchecked_parity))
+                allow_unchecked_parity=bool(a.allow_unchecked_parity),
+                family=a.family)
     write_args_yaml(os.path.join(out, 'args.yaml'), dict(
         [(k, args[k]) for k, _, _ in RECIPE + EXTRA] +
         [('trainer', 'vit'), ('backbone', lv.MODEL_ID),
@@ -1149,8 +1191,8 @@ def main(argv=None):
         bundle = os.path.join(out, 'bundle')
         os.makedirs(bundle, exist_ok=True)
         write_bundle(out, {
-            'bundle_version': 1, 'family': 'leash', 'trainer': 'vit',
-            'task': 'vit', 'project': 'leash-models',
+            'bundle_version': 1, 'family': a.family, 'trainer': 'vit',
+            'task': 'vit', 'project': FAMILY_PROJECT[a.family],
             'name': os.path.basename(out), 'run_dir': out,
             'started_at': started,
             'started_at_iso': time.strftime('%Y-%m-%dT%H:%M:%S',
@@ -1194,6 +1236,9 @@ def fit(torch, dev, a, items, skipped, y, tr, iv, run):
     holdout = a['holdout_val']
     csha = file_sha(os.path.abspath(__file__))
     recipe = recipe_of(a)
+    family = a.get('family') or 'leash'
+    pos, neg = sorted(FAMILY_LABELS[family],
+                      key=lambda k: -FAMILY_LABELS[family][k])
     log('== train_leash_vit %s' % ' '.join(sys.argv[1:]))
     log('  out %s' % out)
     log('  code sha %s  recipe %s' % (csha[:12], json.dumps(recipe)))
@@ -1205,8 +1250,8 @@ def fit(torch, dev, a, items, skipped, y, tr, iv, run):
         'fp32 master  threads %d' % (torch.__version__,
                                      _transformers_version(), dev,
                                      torch.get_num_threads()))
-    log('  dataset %s: %d items (train+val), leashed %d, sequences %d%s'
-        % (a['dataset'], len(items), int(y.sum()),
+    log('  dataset %s: %d items (train+val), %s %d, sequences %d%s'
+        % (a['dataset'], len(items), pos, int(y.sum()),
            len({it['group'] for it in items}),
            ('; skipped ' + ', '.join('%s %d' % kv for kv in
                                      sorted(skipped.items())))
@@ -1216,8 +1261,8 @@ def fit(torch, dev, a, items, skipped, y, tr, iv, run):
             % a['limit'])
     for nm, ix in (('train', tr), ('val', iv)):
         if len(ix):
-            log('  %-5s n=%4d leashed=%4d sequences=%d'
-                % (nm, len(ix), int(y[ix].sum()),
+            log('  %-5s n=%4d %s=%4d sequences=%d'
+                % (nm, len(ix), pos, int(y[ix].sum()),
                    len({items[i]['group'] for i in ix})))
     picked = parity_pick(items, tr, min(a['selfcheck_n'], len(tr)), framing)
     if not picked:
@@ -1315,8 +1360,8 @@ def fit(torch, dev, a, items, skipped, y, tr, iv, run):
 
     ytr = y[tr].astype(np.float32)
     wpos, wneg, npos, nneg = class_weights(ytr)
-    log('  class weights: leashed %.3f (n=%d), unleashed %.3f (n=%d)'
-        % (wpos, npos, wneg, nneg))
+    log('  class weights: %s %.3f (n=%d), %s %.3f (n=%d)'
+        % (pos, wpos, npos, neg, wneg, nneg))
     spe, total, _warm, lr_mult = schedule(len(tr), a)
     stop_at = a['stop_at']
     eb = a['eval_batch'] or 2 * a['batch']
@@ -1410,6 +1455,8 @@ def fit(torch, dev, a, items, skipped, y, tr, iv, run):
     sha = file_sha(sp)
     cap = int(round(lv.CACHE_SCALE * res))
     cfg = {'model_id': lv.MODEL_ID, 'framing': framing, 'res': res,
+           # which crop model this is, and what its p is the probability of
+           'family': family, 'positive': pos, 'negative': neg,
            'unfreeze': a['unfreeze'], 'head_dropout': a['head_dropout'],
            'nreg': net.nreg,
            'features': 'concat[pooler_output, mean patch tokens excl. '

@@ -45,8 +45,26 @@ STD = (0.229, 0.224, 0.225)
 FILL = tuple(int(round(v * 255)) for v in MEAN)
 CACHE_SCALE = 1.15      # long side kept in RAM at training: <= 1.15 x res
 JPEG_Q = 95             # the training / test crops were JPEG files at q95
-FRAMINGS = {'pad050': 0.5, 'pad100': 1.0}
+# pad000 is the detector's box and nothing round it: the framing a dog-bin
+# fit is compared on against pad050 (what is in the box, with and without
+# the street round it).
+FRAMINGS = {'pad000': 0.0, 'pad050': 0.5, 'pad100': 1.0}
+# The name the decoder path goes by in a store's protocol record. It says
+# "leash" because the leash model was the first; a dog-bin gate fit with the
+# same network and pixels (config.json family 'dogbin') is this kind too.
 KIND = 'dinov3-leash'
+# The store stage each crop family's model judges at (gate_store --stage).
+FAMILY_STAGE = {'leash': 'leash', 'dogbin': 'gate'}
+
+
+def family_of(cfg):
+    """The crop family a model's config.json says it is. A config with no
+    family is a leash model: every fit before the trainer wrote one was."""
+    fam = cfg.get('family') or 'leash'
+    if fam not in FAMILY_STAGE:
+        raise ValueError('config.json family %r is not one of %s'
+                         % (fam, sorted(FAMILY_STAGE)))
+    return fam
 
 
 def rect_pad(box, w, h, frac):

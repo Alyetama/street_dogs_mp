@@ -1280,8 +1280,19 @@ def run(args):
 
     vit_dir = os.path.abspath(args.vit_model) if getattr(
         args, 'vit_model', None) else None
-    if vit_dir and STAGE != 'leash':
-        raise SystemExit('--vit-model is a leash model: --stage leash')
+    if vit_dir:
+        # A ViT model judges at its own family's stage and no other: a leash
+        # model at the gate would write P(leashed) into p_dog. Its config
+        # says which it is (leash_vit.family_of; none = leash).
+        import leash_vit
+        try:
+            _fam = leash_vit.family_of(leash_vit.read_config(vit_dir))
+        except (OSError, ValueError, KeyError) as e:
+            raise SystemExit(f'--vit-model {vit_dir}: {e}')
+        if leash_vit.FAMILY_STAGE[_fam] != STAGE:
+            raise SystemExit(
+                f'--vit-model {vit_dir} is a {_fam} model: --stage '
+                f'{leash_vit.FAMILY_STAGE[_fam]}, not {STAGE}')
     if not os.path.exists(os.path.join(OUT_DIR, 'work.parquet')):
         raise SystemExit('no plan yet -- run `gate_store.py plan` first')
     # A record pinned to the ViT leash model resumes with that model only. A

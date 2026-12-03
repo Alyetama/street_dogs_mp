@@ -594,6 +594,10 @@ def c_gpu_guard():
         bad.append('7.9 GiB free accepted')
     if TV.gpu_refusal(8 * G, 16 * G) or TV.gpu_refusal(12.6 * G, 16 * G):
         bad.append('8 GiB free refused')
+    # --min-free-gib: lowered on purpose for a shared card, still a guard
+    if TV.gpu_refusal(5.5 * G, 16 * G, 5) or not TV.gpu_refusal(4.9 * G,
+                                                                16 * G, 5):
+        bad.append('--min-free-gib 5 is not the line')
     return bad
 
 
@@ -1339,7 +1343,7 @@ MUTANTS = [
      mutant('    if d.max() > tol or flips:', '    if d.max() > tol:',
             c_reload_gap)),
     ('the GPU guard off',
-     mutant('    if free >= MIN_FREE_GIB * 2 ** 30:', '    if True:',
+     mutant('    if free >= need * 2 ** 30:', '    if True:',
             c_gpu_guard)),
     ('a non-empty --out accepted',
      mutant("                return '%s already exists and is not empty' "

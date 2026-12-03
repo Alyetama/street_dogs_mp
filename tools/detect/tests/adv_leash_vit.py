@@ -39,7 +39,8 @@ What has to hold:
       kinds summed
   v11 check_protocol refuses pad050@448 into a full@640 record and back, and
       a crop change at the same imgsz
-  v12 run(): --vit-model refused on the gate stage before anything is read;
+  v12 run(): --vit-model refused at another family's stage (a leash model
+      on the gate, a dog-bin model on leash) before anything else is read;
       --max-unreadable defaults to MAX_UNREADABLE; the guards sit before the
       pool / the shard write
   v17 a record pinned to the ViT model: a run without --vit-model is
@@ -581,17 +582,39 @@ def c_run():
     bad = []
     old = os.environ.get('GATE_ROOT')
     os.environ['GATE_ROOT'] = tempfile.mkdtemp(dir=TMP)   # never data/
-    mdir = tempfile.mkdtemp(dir=TMP)                      # empty: unread
+    # A model judges at its own family's stage (config.json family; none =
+    # leash). Only config.json is read for that, before anything else.
+    def model_dir(family=None, empty=False):
+        d = tempfile.mkdtemp(dir=TMP)
+        if not empty:
+            cfg = {'model_id': LV.MODEL_ID, 'framing': 'pad050'}
+            if family:
+                cfg['family'] = family
+            json.dump(cfg, open(os.path.join(d, 'config.json'), 'w'))
+        return d
+    mdir = model_dir()                                    # a leash model
     real_run = GS.run
     try:
-        for stage, want in (('gate', '--stage leash'),
-                            ('leash', 'no plan yet')):
+        for fam, stage, want in ((None, 'gate', '--stage leash'),
+                                 (None, 'leash', 'no plan yet'),
+                                 ('leash', 'gate', '--stage leash'),
+                                 ('dogbin', 'leash', '--stage gate'),
+                                 ('dogbin', 'gate', 'no plan yet'),
+                                 ('cats', 'gate', 'family')):
             try:
-                GS.main(['run', '--stage', stage, '--vit-model', mdir])
-                bad.append(f'{stage}: run() went ahead')
+                GS.main(['run', '--stage', stage, '--vit-model',
+                         model_dir(fam)])
+                bad.append(f'{fam} model on {stage}: run() went ahead')
             except SystemExit as e:
                 if want not in str(e.code):
-                    bad.append(f'--vit-model on {stage}: {e.code!r}')
+                    bad.append(f'--vit-model ({fam}) on {stage}: {e.code!r}')
+        try:
+            GS.main(['run', '--stage', 'gate', '--vit-model',
+                     model_dir(empty=True)])
+            bad.append('a model dir with no config.json: run() went ahead')
+        except SystemExit as e:
+            if 'config.json' not in str(e.code):
+                bad.append(f'no config.json: {e.code!r}')
         GS.run = lambda a: a                      # what main() parsed
         a = GS.main(['run', '--stage', 'leash', '--vit-model', mdir])
         if a.max_unreadable != GS.MAX_UNREADABLE or a.vit_model != mdir:
@@ -607,7 +630,7 @@ def c_run():
     src = open(GS.__file__).read()
     body = src[src.index('def run(args):'):src.index('def status(args):')]
     at = {k: body.find(k) for k in (
-        "STAGE != 'leash'", "'work.parquet')", 'unreadable_roots(',
+        'FAMILY_STAGE[_fam] != STAGE', "'work.parquet')", 'unreadable_roots(',
         'pin_protocol(dict(want', 'parity_check(', '.Pool(',
         'refuse_unreadable_shard(', 'pq.write_table(', 'args.max_unreadable',
         "want = {'crop': vspec['framing']", 'k[err] = k.get(err, 0) + 1',
@@ -616,7 +639,7 @@ def c_run():
     missing = [k for k, v in at.items() if v < 0]
     if missing:
         return bad + [f'run() lost {missing}']
-    for a, b in (("STAGE != 'leash'", "'work.parquet')"),
+    for a, b in (('FAMILY_STAGE[_fam] != STAGE', "'work.parquet')"),
                  ('unreadable_roots(', 'pin_protocol(dict(want'),
                  ('unreadable_roots(', 'leash_vit.load('),
                  ('unreadable_parity_frames(', 'leash_vit.load('),
@@ -996,9 +1019,10 @@ MUTANTS = [
      mutant('gate_store',
             '    if {k: pinned.get(k) for k in want} == want:',
             "    if pinned.get('imgsz') == want.get('imgsz'):", c_protocol)),
-    ('--vit-model allowed on the gate stage',
-     mutant('gate_store', "    if vit_dir and STAGE != 'leash':",
-            '    if False:', c_run)),
+    ('a ViT model allowed at another family\'s stage',
+     mutant('gate_store',
+            '        if leash_vit.FAMILY_STAGE[_fam] != STAGE:',
+            '        if False:', c_run)),
     ('the roots preflight after the protocol pin',
      mutant('gate_store', '    _no = unreadable_roots(roots, need)\n',
             "    _no = ''\n", c_run)),
