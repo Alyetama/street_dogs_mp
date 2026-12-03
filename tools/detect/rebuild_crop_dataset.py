@@ -98,7 +98,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # old NAME_RE here, '^(?:flag_|pos_)?(?:le|un|no|nd)?_?(\d{6,})[_.]', could not
 # read 'pos_ls_<id>_<k>.jpg' and read '<13-digit ts>_<id>_<conf>.jpg' as an
 # image_id equal to the timestamp.
-_UID_RE = re.compile(r'^(ls|hn|hp|ga|la|lc|fl)_(\d{6,})_([db]\d+)\.jpg$')
+_UID_RE = re.compile(
+    r'^(ls|hn|hp|ga|la|lc|fl)_(\d{6,})_([db]\d+|g\d+d\d+)\.jpg$')
 _LEGACY_RE = re.compile(
     r'^(flag_|pos_)?(ls_|le_|un_|no_|nd_)?(\d{6,})_(?:[db])?(\d+)\.jpg$')
 _TS_LED_RE = re.compile(r'^\d{13}_')
@@ -120,13 +121,17 @@ def _parse_name_fallback(fname):
 try:
     from crop_sources import (parse_name, HUMAN_SOURCES, FORBIDDEN_PATH_RE,
                               FRAMINGS, DRAWN_SOURCES, FAMILY_CLASSES,
-                              LS_IOU)
+                              LS_IOU, joined_by_overlap)
 except Exception:                         # pragma: no cover - see above
     parse_name = _parse_name_fallback
     HUMAN_SOURCES = frozenset({'ls_box', 'hard_negative', 'hard_positive',
                                'gate_audit', 'leash_audit', 'leash_call',
                                'frame_label'})
     DRAWN_SOURCES = frozenset({'ls_box', 'frame_label'})
+
+    def joined_by_overlap(row):
+        return row.get('source') in DRAWN_SOURCES or bool(re.match(
+            r'^g\d+d\d+$', str(row.get('det_key') or '')))
     FORBIDDEN_PATH_RE = re.compile(
         r'(?:^|/)data/(?:gate(?:_[^/]*)?|leash)(?:/|$)'
         r'|llm_[a]nnotations|tri[a]ge|guess|mistakes|hidden_dogs|confusion')
@@ -822,12 +827,20 @@ def dedup_rows(rows, hamming=6, emb_groups=None, iou_thr=LS_IOU):
     groups = dict(groups)
     ambiguous_images = set()
     drawn_boxes = collections.defaultdict(list)    # image -> [(key, box)]
-    drawn = sorted((r for r in rows if r.get('source') in DRAWN_SOURCES),
+    # ...and so is a detector box of ANOTHER generation (crop_sources.
+    # xgen_key): its det_idx is not this store's, so it is joined the way a
+    # drawn box is -- to the detector box it overlaps, else to another such
+    # box, else it is a box of its own.
+    drawn = sorted((r for r in rows if joined_by_overlap(r)),
                    key=lambda r: (_rank(r), r['uid']))
     for r in drawn:
+        # the box it is joined by: its own -- and for another generation's
+        # detector box, that detector's box rather than a redraw of it
+        rb = r.get('box') if r.get('source') in DRAWN_SOURCES else (
+            r.get('pool_box') or r.get('box'))
         # one hit per BOX: two det keys joined above are one box
         hits = sorted({det_uf.find(k) for k, b in det_boxes.get(
-            r['image_id'], ()) if r.get('box') and _iou(r['box'], b)
+            r['image_id'], ()) if rb and _iou(rb, b)
             >= iou_thr})
         if len(hits) >= 2:
             ambiguous_images.add(r['image_id'])
@@ -840,7 +853,7 @@ def dedup_rows(rows, hamming=6, emb_groups=None, iou_thr=LS_IOU):
             # a Label Studio task and 'b0' of an annotate-page save are two
             # different boxes that happen to share an index.
             dh = [k for k, b in drawn_boxes.get(r['image_id'], ())
-                  if r.get('box') and _iou(r['box'], b) >= iou_thr]
+                  if rb and _iou(rb, b) >= iou_thr]
             if len(dh) >= 2:
                 ambiguous_images.add(r['image_id'])
             elif dh:
@@ -849,8 +862,8 @@ def dedup_rows(rows, hamming=6, emb_groups=None, iou_thr=LS_IOU):
             else:
                 key = (r['image_id'], r['uid'])
                 groups[key] = [r]
-                if r.get('box'):
-                    drawn_boxes[r['image_id']].append((key, r['box']))
+                if rb:
+                    drawn_boxes[r['image_id']].append((key, rb))
     for r in rows:
         if not r.get('det_key'):
             groups.setdefault((r['image_id'], r['uid']), []).append(r)
@@ -1389,6 +1402,26 @@ def largest_creator_share(rows):
 
 # ── the assertions ──────────────────────────────────────────────────────────
 
+# What check_rows says of a manifest that dedup_rows has not run on yet, and
+# will: the same bytes or key twice, and one detector box under two det keys.
+PRE_DEDUP = ('appear more than once', 'under two det keys', 'no sequence')
+
+
+def manifest_precheck(rows):
+    """check_rows on the manifest as collected, less what the dedup is there
+    to resolve (PRE_DEDUP) -- those are asserted again on the plan, after it.
+
+    'under two det keys' was missing from that list: the assertion arrived
+    with the leash rebuild (2026-11-15), no dog-bin build ran until
+    2026-12-02, and that one died here on 4 gen-1 double-boxed pairs (a gate
+    audit row d1 and a review-queue row d0 of one object) that dedup_rows
+    step 1 joins.
+    """
+    pre = check_rows([dict(r, split='train') for r in rows], (), None, None,
+                     allow_noseq=True)
+    return [b for b in pre if not any(k in b for k in PRE_DEDUP)]
+
+
 def check_rows(rows, reserves=(), cap=None, max_noseq_frac=None,
                conflict_uids=(), framings=None, reserved_crops=None,
                allow_noseq=False, max_per_creator=None, band_balance=None):
@@ -1473,10 +1506,12 @@ def check_rows(rows, reserves=(), cap=None, max_noseq_frac=None,
     # the dedup and box-twin checks below treat equal (image_id, det_key) as
     # one box, which is only true within one generation. crop_sources reads
     # the build's own generation only; two here means something else did.
+    # A row of another generation keyed as one ('g<gen>d<n>') is joined by
+    # overlap only (joined_by_overlap) and is not counted here.
     gens = collections.defaultdict(list)
     for r in rows:
         g = (r.get('provenance') or {}).get('gen')
-        if g is not None:
+        if g is not None and str(r.get('det_key') or '').startswith('d'):
             gens[g].append(r['uid'])
     if len(gens) > 1:
         fail('crops of %d detector generations (%s) in one dataset'
@@ -1867,10 +1902,7 @@ def manifest_main(args, reserves):
     print('manifest rows: %d (%s)' % (len(rows), ', '.join(
         '%s %d' % kv for kv in sorted(collections.Counter(
             '%s/%s' % (r['source'], r['label']) for r in rows).items()))))
-    pre = check_rows([dict(r, split='train') for r in rows], (), None, None,
-                     allow_noseq=True)
-    pre = [b for b in pre if 'appear more than once' not in b
-           and 'no sequence' not in b]
+    pre = manifest_precheck(rows)
     if pre:
         raise SystemExit('the manifest itself fails: ' + '; '.join(pre))
 

@@ -156,7 +156,8 @@ def D(*parts):
 # A missing one is fatal -- a build with no held-out set is how dogbin_v3 was
 # accepted on crops it had trained on -- unless --no-reserve says so on the
 # record. The acceptance set can never be replaced from the command line;
-# --test-set replaces the second, --reserve adds more (family_reserves). `max_per_sequence` matches the dataset each family is compared with
+# --test-set replaces the second, any further ones are always held out, and
+# --reserve adds more (family_reserves). `max_per_sequence` matches the dataset each family is compared with
 # (dogbin_v5's 3, leash_v2's 5).
 FAMILIES = {
     'dogdet': {
@@ -172,7 +173,10 @@ FAMILIES = {
         'base': 'dogbin_v5',
         'classes': ('dog', 'not_dog'),
         'what': 'crops, dog against not a dog',
-        'reserves': ('dogbin_acceptance_set.json', 'dogbin_test_v1.json'),
+        # the third is the gen-2 leak test: human not-dog verdicts on boxes
+        # the live gate kept (reserve_test_set.py --gen 2, 2026-12-02)
+        'reserves': ('dogbin_acceptance_set.json', 'dogbin_test_v1.json',
+                     'dogbin_leak_test_gen2.json'),
         'max_per_sequence': 3,
     },
     'leash': {
@@ -196,6 +200,18 @@ def _audit_name(stage, gen):
     return fn_audit.audit_name(fn_audit.spec(stage)['audit_dir'], gen)
 
 
+def _audit_gens(stage):
+    """fn_audit.audit_gens, imported late like _audit_name; [1] when the
+    audit module cannot say."""
+    if DETECT not in sys.path:
+        sys.path.insert(0, DETECT)
+    try:
+        import fn_audit
+        return fn_audit.audit_gens(stage)
+    except Exception:                     # noqa: BLE001 - a listing, not a read
+        return [1]
+
+
 def stores(gen=1):
     """Every store an annotation can be in, and which build reads it, for a
     build whose boxes are detector generation `gen`. Named here so the
@@ -206,9 +222,16 @@ def stores(gen=1):
     (crop_sources.audit_ctx_for), so the digests have to describe THOSE
     files -- a gen-2 build digesting data/fn_audit would record a ledger it
     never read. stores_for(detect_root) picks the generation.
+
+    ONE EXCEPTION, dog-bin: the gate audit of every OTHER generation is read
+    too, as rows matched by box overlap and never by det key
+    (crop_sources.other_gen_roots, xgen_key) -- the not-dogs a later
+    detector lets through are the gate's hardest negatives, and a build
+    pinned to gen 1 left all of them out. Their ledgers are digested under
+    '<store>_gen<N>'.
     """
     ga, la = _audit_name('gate', gen), _audit_name('leash', gen)
-    return {
+    out = {
         'hard_negatives': {'ledger': D('hard_negatives', 'labels.jsonl'),
                            'crops': None, 'for': ('dogdet', 'dogbin', 'leash')},
         'hard_positives': {'ledger': D('hard_positives', 'labels.jsonl'),
@@ -256,7 +279,31 @@ def stores(gen=1):
                                  'crops': None, 'for': ('leash',)},
         'leash_test_set': {'ledger': D('leash_test_v1.json'),
                            'crops': None, 'for': ('leash',)},
+        'dogbin_leak_test_set': {'ledger': D('dogbin_leak_test_gen2.json'),
+                                 'crops': None, 'for': ('dogbin',)},
     }
+    # THE DOG-BIN READS THE GATE AUDIT OF EVERY GENERATION (crop_sources.
+    # collect: the others' verdicts come with their own boxes and crops, as
+    # xgen rows), and each one's leash audit as vetoes on those boxes. So
+    # their ledgers are inputs too, digested under the generation's name.
+    for g in _audit_gens('gate'):
+        if g == gen:
+            continue
+        xa = _audit_name('gate', g)
+        out['gate_audit_gen%d' % g] = {
+            'ledger': D(xa, 'verdicts.jsonl'), 'crops': D(xa, 'full'),
+            'gen': g, 'for': ('dogbin',)}
+        out['gate_audit_edited_gen%d' % g] = {
+            'ledger': D(xa, 'pool.parquet'), 'crops': D(xa, 'edited'),
+            'gen': g, 'for': ('dogbin',)}
+    for g in _audit_gens('leash'):
+        if g == gen:
+            continue
+        xl = _audit_name('leash', g)
+        out['leash_audit_gen%d' % g] = {
+            'ledger': D(xl, 'verdicts.jsonl'), 'crops': None,
+            'gen': g, 'for': ('dogbin',)}
+    return out
 
 
 def stores_for(detect_root):
@@ -1450,7 +1497,9 @@ def family_reserves(family, extra=None, no_reserve=False, test_set=None):
     if not names:
         raise SystemExit('%s has no reserves configured' % (family,))
     paths = [D(names[0])]
-    paths += [test_set] if test_set else [D(n) for n in names[1:]]
+    paths += [test_set] if test_set else [D(n) for n in names[1:2]]
+    # every further frozen set of the family, whatever --test-set says
+    paths += [D(n) for n in names[2:]]
     for p in extra or ():
         if os.path.abspath(p) not in {os.path.abspath(q) for q in paths}:
             paths.append(p)
@@ -1589,12 +1638,33 @@ def resolve_dataset(name):
     return os.path.join(training_root(), name)
 
 
-def framing_reserves(out):
+def framing_family(out, family=None):
+    """The crop family of the dataset at `out`: its bundle manifest's, or
+    `family` for a build still being written (no bundle yet). A dataset that
+    is not a crop family's, or not the one asked for, is refused."""
+    man = _read_json(os.path.join(out, 'bundle', 'manifest.json'))
+    got = man.get('family') if isinstance(man, dict) else None
+    crop = sorted(f for f, v in FAMILIES.items() if v['kind'] == 'classify')
+    if got is None:
+        if not os.path.isdir(out + '.stage'):
+            raise SystemExit('%s has no bundle and is not being built: an '
+                             'unfinished build, nothing to cut from' % (out,))
+        got = family
+    if got not in crop:
+        raise SystemExit('%s is a %s dataset, not one of %s'
+                         % (out, got, ' / '.join(crop)))
+    if family and got != family:
+        raise SystemExit('%s is a %s dataset, not a %s one'
+                         % (out, got, family))
+    return got
+
+
+def framing_reserves(out, family='leash'):
     """(image_ids, sequences, note) a framed crop must never be cut for.
 
     The dataset's own reserves.json (what the rebuilder held out, with the
     sequences it resolved for them) AND the family's frozen files themselves
-    (family_reserves('leash'): the acceptance set and leash_test_v1, by
+    (family_reserves(family): the acceptance set and the frozen test sets, by
     image_id and by sequence) -- so a reserves.json that is stale, or was
     written against another test set, still cannot hand the ViT trainer a
     frozen test image. A dataset with NO readable reserves.json is refused,
@@ -1627,7 +1697,7 @@ def framing_reserves(out):
             seqs |= {str(x) for x in res.get('sequences') or ()}
     files = []
     if not no_reserve:
-        for p in family_reserves('leash'):
+        for p in family_reserves(family):
             doc = _read_json(p)
             if not isinstance(doc, dict) or not doc.get('image_ids'):
                 raise SystemExit('%s names no image_ids: the frozen set it '
@@ -1642,7 +1712,7 @@ def framing_reserves(out):
     return ids, seqs, note
 
 
-def framing_rows(out, classes):
+def framing_rows(out, classes, family='leash'):
     """(rows to cut, {reason: n} of rows left alone) from <out>/crops.jsonl.
 
     Only train and val rows with a label of this family. A row naming a
@@ -1655,7 +1725,7 @@ def framing_rows(out, classes):
                          'here, and the framed crops are cut from its rows'
                          % (out,))
     rows = _read_jsonl(path)
-    reserved_ids, reserved_seqs, _note = framing_reserves(out)
+    reserved_ids, reserved_seqs, _note = framing_reserves(out, family)
     todo, left, leaked = [], {}, []
     for r in rows:
         split, label = str(r.get('split')), str(r.get('label'))
@@ -1827,8 +1897,11 @@ def _framing_frame(job):
 
 def add_framing(dataset, framing=VIT_FRAMING, workers=4, force=False,
                 allow_missing_frames=0, by='', parity_n=FRAMING_PARITY_N,
-                say=print):
-    """Cut <dataset>/<framing>/ from a leash dataset's own crop rows.
+                say=print, family=None):
+    """Cut <dataset>/<framing>/ from a crop dataset's own crop rows.
+
+    Leash or dog-bin: the family is the dataset's own (its bundle manifest;
+    `family` for a build still being written, and a check otherwise).
 
     Writes only inside the dataset directory: everything goes to
     <framing>.part/ and is renamed into place once the cut is complete and
@@ -1849,23 +1922,16 @@ def add_framing(dataset, framing=VIT_FRAMING, workers=4, force=False,
     out = os.path.normpath(dataset)
     if not os.path.isdir(out):
         raise SystemExit('no such dataset: %s' % (out,))
-    # A FINISHED LEASH BUILD, or one being built right now (the build runs
-    # this as its last step, before its bundle is written)
-    man = _read_json(os.path.join(out, 'bundle', 'manifest.json'))
-    if man:
-        if man.get('family') != 'leash':
-            raise SystemExit('%s is a %s dataset, not a leash one'
-                             % (out, man.get('family')))
-    elif not os.path.isdir(out + '.stage'):
-        raise SystemExit('%s has no bundle and is not being built: an '
-                         'unfinished build, nothing to cut from' % (out,))
+    # A FINISHED CROP BUILD, or one being built right now (a leash build
+    # runs this as its last step, before its bundle is written)
+    family = framing_family(out, family)
     dest = os.path.join(out, framing)
     if os.path.exists(dest) and not force:
         raise SystemExit('%s already exists -- pass --force to cut it again'
                          % (dest,))
-    classes = FAMILIES['leash']['classes']
+    classes = FAMILIES[family]['classes']
     started = time.time()
-    rows, left = framing_rows(out, classes)
+    rows, left = framing_rows(out, classes, family)
     if not rows:
         raise SystemExit('%s/crops.jsonl has no train or val row to cut'
                          % (out,))
@@ -1997,7 +2063,7 @@ def add_framing(dataset, framing=VIT_FRAMING, workers=4, force=False,
             'skipped_reasons': dict(reasons),
             'parity': parity,
             # what was held out, and from where (framing_reserves)
-            'reserves': framing_reserves(out)[2],
+            'reserves': framing_reserves(out, family)[2],
             'made_at': int(started),
             'made_at_iso': time.strftime('%Y-%m-%dT%H:%M:%S',
                                          time.localtime(started)),
@@ -2573,8 +2639,8 @@ def main(argv=None):
                          'creator cap, balance each split\'s positive rate '
                          'per crop short-side band. Off by default; recorded')
     ap.add_argument('--add-framing', metavar='FRAMING',
-                    help='leash only, and builds nothing: cut the ViT '
-                         'leash model\'s framing (%s) into an EXISTING leash '
+                    help='leash or dogbin, and builds nothing: cut a ViT '
+                         'crop model\'s framing (%s) into an EXISTING '
                          'dataset (--dataset), from its own crops.jsonl rows '
                          '-- what every leash build now does as its last '
                          'step. Writes only <dataset>/<FRAMING>/' % (
@@ -2592,9 +2658,9 @@ def main(argv=None):
                          'called, and build nothing')
     a = ap.parse_args(argv)
     if a.add_framing:
-        if a.family != 'leash':
-            ap.error('--add-framing is for --family leash (the ViT leash '
-                     'model\'s crops)')
+        if a.family not in ('leash', 'dogbin'):
+            ap.error('--add-framing is for --family leash or dogbin (the '
+                     'crops a ViT crop model is trained on)')
         _dying_cleans_up()
         if DETECT not in sys.path:
             sys.path.insert(0, DETECT)
@@ -2602,7 +2668,8 @@ def main(argv=None):
         crop_sources.low_priority()        # the drives are shared
         add_framing(resolve_dataset(a.dataset), a.add_framing,
                     workers=a.workers, force=a.force,
-                    allow_missing_frames=a.allow_missing_frames, by=a.by)
+                    allow_missing_frames=a.allow_missing_frames, by=a.by,
+                    family=a.family)
         return 0
     if a.list or not a.family:
         root = None

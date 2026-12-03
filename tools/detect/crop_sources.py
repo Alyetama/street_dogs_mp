@@ -100,7 +100,13 @@ FORBIDDEN_PATH_RE = re.compile(
     r'|llm_[a]nnotations|tri[a]ge|guess|mistakes|hidden_dogs|confusion')
 
 # The ONE filename form this module writes.
-UID_RE = re.compile(r'^(ls|hn|hp|ga|la|lc|fl)_(\d{6,})_([db]\d+)\.jpg$')
+UID_RE = re.compile(
+    r'^(ls|hn|hp|ga|la|lc|fl)_(\d{6,})_([db]\d+|g\d+d\d+)\.jpg$')
+# A detector box of ANOTHER generation than the one a build joins: 'g<gen>d<n>'
+# (xgen_key). Its number is that generation's det_idx, so it is never equal to
+# a 'd<n>' of this build's store; like a drawn box it is one box with another
+# row only by overlap (joined_by_overlap).
+XGEN_KEY_RE = re.compile(r'^g(\d+)d(\d+)$')
 # Every legacy form the older datasets use: le_/un_/no_/nd_ (Label Studio
 # leashed/unleashed/negative, from the old build_crop_dataset.py), ls_ (the
 # last build's Label Studio crops), flag_/pos_ (folded-in harvest crops) and
@@ -168,6 +174,20 @@ def _say(text):
 
 def uid_for(source, image_id, det_key):
     return '%s_%s_%s.jpg' % (SOURCE_PREFIX[source], image_id, det_key)
+
+
+def xgen_key(gen, det_idx):
+    """The det_key of detector generation `gen`'s box `det_idx` in a build
+    that joins another generation's store."""
+    return 'g%dd%d' % (int(gen), int(det_idx))
+
+
+def joined_by_overlap(row):
+    """True when a row is one box with another only where their boxes
+    overlap, never where their keys are equal: a box a person drew, or a
+    detector box of another generation (xgen_key)."""
+    return row.get('source') in DRAWN_SOURCES or bool(
+        XGEN_KEY_RE.match(str(row.get('det_key') or '')))
 
 
 def parse_name(fname):
@@ -542,6 +562,51 @@ def other_gen_verdicts(stage, gen):
     return out
 
 
+def other_gen_roots(stage, detect_root):
+    """[(generation, store)] of every OTHER generation's audit of `stage`
+    whose pool says which store it was cut from -- what a build joining
+    `detect_root` reads as xgen rows. One whose pool cannot be read is said
+    aloud and left out, as audit_gens leaves out a dir with no pool. A
+    `detect_root` that names no generation has no "other" ones: the build's
+    own audit read (audit_candidates -> join_gen) has refused it already."""
+    import fn_audit as fa
+    gen = store_gen_of(detect_root)
+    if gen is None:
+        return []
+    out = []
+    for g in fa.audit_gens(stage):
+        if g == gen:
+            continue
+        try:
+            root = fa.ctx(stage, g).meta.get('detect_root')
+        except (fa.PoolIdentityError, fa.GenError, ValueError, OSError) as e:
+            _say('note: the gen-%d %s audit cannot be read (%s) -- its '
+                 'verdicts are left out' % (g, stage, e))
+            continue
+        if not root or not os.path.isdir(root):
+            _say('note: the gen-%d %s audit pool names no store on this '
+                 'machine (%r) -- its verdicts are left out' % (g, stage, root))
+            continue
+        out.append((g, root))
+    return out
+
+
+def xgen_vetoes(vetoes):
+    """Another generation's vetoes, renamed so they match rows by overlap
+    only (xgen_key): a veto keyed 'd<n>' there is not box 'd<n>' here."""
+    out = []
+    for v in vetoes:
+        k = str(v.get('det_key') or '')
+        if k.startswith('d') and k[1:].isdigit() and v.get('gen') is not None:
+            v = dict(v, det_key=xgen_key(v['gen'], k[1:]))
+        elif k.startswith('d'):
+            # a review-ledger veto of that generation: no gen on the record
+            # to name it by, so it can only ever match by its box
+            v = dict(v, det_key=None)
+        out.append(v)
+    return out
+
+
 def pool_rows(stage, keys, con=None, *, gen):
     """{(image_id, det_idx): (x1, y1, x2, y2, cell, drive)} from generation
     `gen`'s audit pool of this stage.
@@ -794,9 +859,19 @@ def flag_candidates(label, detect_root, ledger=None, corrections=None,
     return rows, c
 
 
-def audit_candidates(stage, con=None, *, detect_root):
+def audit_candidates(stage, con=None, *, detect_root, xgen=False,
+                     others_read=False):
     """(rows, counts) for the audit ledger of `detect_root`'s generation,
     reusing the page's own crops.
+
+    `xgen`: `detect_root` is ANOTHER generation's store than the one the
+    build joins (collect reads the gate audit of every generation for the
+    dog-bin). The verdict, the box and the crop are that generation's own,
+    read from its own pool, so the row is as good a label as any -- but its
+    det_idx is not a key of this build, and it is named 'g<gen>d<n>'
+    (xgen_key) so nothing can match it to a 'd<n>' by key.
+    `others_read`: the caller reads the other generations too, so they are
+    not announced as left out.
 
     WHICH LEDGER: audit_ctx_for(stage, detect_root) -- the build's own
     generation, its pool checked to be cut from this very store. The other
@@ -831,7 +906,7 @@ def audit_candidates(stage, con=None, *, detect_root):
     source = AUDIT_SOURCE[stage]
     c = collections.Counter()
     gen = join_gen(detect_root)
-    other = other_gen_verdicts(stage, gen)
+    other = {} if (xgen or others_read) else other_gen_verdicts(stage, gen)
     if other:
         c['other_gen_verdicts'] = sum(n for n in other.values() if n > 0)
         _say('%s: %s verdict(s) of other detector generations left out (this '
@@ -902,7 +977,7 @@ def audit_candidates(stage, con=None, *, detect_root):
             prov['redraw_box'] = [float(x) for x in redraw]
         rows.append({
             'source': source, 'label': cls, 'image_id': iid,
-            'det_key': 'd%d' % di,
+            'det_key': xgen_key(ac.gen, di) if xgen else 'd%d' % di,
             'box': [float(x) for x in box] if box else None,
             'pool_box': [float(x) for x in prow[:4]] if prow else None,
             'cell_drive': (prow[4], prow[5]) if prow else None,
@@ -1208,8 +1283,14 @@ def apply_box_vetoes(rows, vetoes, drop_labels, kind):
     # same key. Every audit row and veto says which generation it is
     # (provenance.gen / gen); more than one among them is a build that read
     # two generations, and it stops here rather than veto the wrong boxes.
-    gens = {(r.get('provenance') or {}).get('gen') for r in rows} | \
-        {v.get('gen') for v in vetoes}
+    # A row or veto of another generation that says so in its KEY
+    # ('g<gen>d<n>', xgen_key) is never matched by key -- only by overlap,
+    # which is true of any two boxes on one frame -- and takes no part.
+    def _d(k):
+        return str(k or '').startswith('d')
+    gens = {(r.get('provenance') or {}).get('gen') for r in rows
+            if _d(r.get('det_key'))} | \
+        {v.get('gen') for v in vetoes if _d(v.get('det_key'))}
     gens.discard(None)
     if len(gens) > 1:
         raise SystemExit('apply_box_vetoes (%s): rows and vetoes of detector '
@@ -1508,9 +1589,23 @@ def collect(family, stage, tasks, export_path, detect_root=None, roots=None,
                 cand += r
                 counts['sources']['hard_negative' if label == 'false_positive'
                                   else 'hard_positive'] = dict(c, rows=len(r))
-            r, c = audit_candidates('gate', con, detect_root=detect_root)
+            # EVERY generation's gate audit. "Is this a dog" is a question
+            # about a box, and each generation's verdicts come with their
+            # own boxes and crops (its pool): the gen-2 sheets are where
+            # people mark what the live gate lets through, and a build that
+            # joins the gen-1 store used to leave all of them out. The
+            # other generations' rows are xgen rows (audit_candidates).
+            r, c = audit_candidates('gate', con, detect_root=detect_root,
+                                    others_read=True)
             cand += r
             counts['sources']['gate_audit'] = dict(c)
+            xroots = other_gen_roots('gate', detect_root)
+            for g, xroot in xroots:
+                r, c = audit_candidates('gate', con, detect_root=xroot,
+                                        xgen=True)
+                cand += r
+                counts['sources']['gate_audit_gen%d' % g] = dict(
+                    c, detect_root=xroot)
         else:
             r, c = audit_candidates('leash', con, detect_root=detect_root)
             cand += r
@@ -1551,6 +1646,12 @@ def collect(family, stage, tasks, export_path, detect_root=None, roots=None,
         # the duckdb connection is open, applied after the cut)
         cross, cc = other_family_vetoes(family, detect_root, con)
         counts['cross_family_verdicts'] = dict(cc)
+        if family == 'dogbin':
+            # ...and on the other generations' boxes, matched by overlap
+            for g, xroot in xroots:
+                xv, xc = other_family_vetoes(family, xroot, con)
+                cross += xgen_vetoes(xv)
+                counts['cross_family_verdicts_gen%d' % g] = dict(xc)
 
         # ---- 2. exclusions -------------------------------------------------
         excl, digests = exclusions(family, training_root)
