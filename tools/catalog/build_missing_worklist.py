@@ -49,6 +49,9 @@ import glob
 import json
 import os
 import sys
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import photo_moves  # noqa: E402  (2026 drive reorganization: moved cells)
 from collections import defaultdict
 
 import polars as pl
@@ -71,7 +74,8 @@ def jpgs_on_disk(image_dirs, cell):
     """Every image id already downloaded for ``cell``, across all image roots."""
     have = set()
     for root in image_dirs:
-        d = os.path.join(root, cell, 'ground_animal_images')
+        d = os.path.join(photo_moves.cell_root(root, cell), cell,
+                         'ground_animal_images')
         try:
             with os.scandir(d) as it:
                 for e in it:

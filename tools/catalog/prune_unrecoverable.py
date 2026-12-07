@@ -39,6 +39,9 @@ import glob
 import json
 import os
 import sys
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import photo_moves  # noqa: E402  (2026 drive reorganization: moved cells)
 from collections import defaultdict
 
 import polars as pl
@@ -75,7 +78,8 @@ def load_worklist(wl_dir):
 def jpgs_on_disk(image_roots, cell):
     have = set()
     for root in image_roots:
-        d = os.path.join(root, cell, 'ground_animal_images')
+        d = os.path.join(photo_moves.cell_root(root, cell), cell,
+                         'ground_animal_images')
         try:
             with os.scandir(d) as it:
                 for e in it:

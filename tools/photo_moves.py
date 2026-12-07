@@ -67,6 +67,40 @@ def pair_root(pair_roots, cell, drive):
     return pair_roots.get((cell, drive)) if pair_roots else None
 
 
+@functools.lru_cache(maxsize=1)
+def _by_old_folder():
+    """{realpath of an old <root>/<cell>: new root}, for code that holds a
+    folder path rather than a drive label (the downloaders' --image-dir)."""
+    out = {}
+    try:
+        with open(moves_file(), newline='') as fh:
+            for r in csv.DictReader(fh):
+                old = (r.get('old_folder') or '').rstrip('/')
+                new = (r.get('new_folder') or '').rstrip('/')
+                if old and new:
+                    out[os.path.realpath(old)] = os.path.dirname(new)
+    except OSError:
+        pass
+    return out
+
+
+@functools.lru_cache(maxsize=65536)
+def cell_root(root, cell):
+    """`root` (a folder holding <cell>/) redirected to the new drive when
+    <root>/<cell> was moved there and the new folder is mounted; otherwise
+    `root` unchanged. Downloads into a moved cell then land next to its
+    existing photos instead of re-creating the old folder."""
+    if not root or not cell:
+        return root
+    new = _by_old_folder().get(
+        os.path.realpath(os.path.join(str(root), str(cell))))
+    if new and os.path.isdir(os.path.join(new, str(cell))):
+        return new
+    return root
+
+
 def clear_cache():
     _moves.cache_clear()
     _moved_root.cache_clear()
+    _by_old_folder.cache_clear()
+    cell_root.cache_clear()

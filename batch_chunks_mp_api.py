@@ -1,4 +1,5 @@
 import argparse
+import sys
 import compression.zstd as zstd
 import gc
 import glob
@@ -25,6 +26,9 @@ from dotenv import load_dotenv
 from global_land_mask import globe
 from requests.adapters import HTTPAdapter
 from tqdm import tqdm
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+import photo_moves  # noqa: E402  (2026 drive reorganization: moved cells)
 from urllib3.util.retry import Retry
 
 matplotlib.use('Agg')
@@ -255,7 +259,8 @@ def have_ids(have_dirs, cell):
     """
     ids = set()
     for root in have_dirs:
-        d = os.path.join(root, cell, 'ground_animal_images')
+        d = os.path.join(photo_moves.cell_root(root, cell), cell,
+                         'ground_animal_images')
         try:
             with os.scandir(d) as it:
                 for e in it:
@@ -859,7 +864,8 @@ def process_region(west,
             )
 
     if IMAGE_DIR:
-        output_folder_name = os.path.join(IMAGE_DIR, safe_region_id,
+        output_folder_name = os.path.join(
+            photo_moves.cell_root(IMAGE_DIR, safe_region_id), safe_region_id,
                                           'ground_animal_images')
     else:
         output_folder_name = os.path.join(region_dir, 'ground_animal_images')

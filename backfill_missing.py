@@ -35,6 +35,7 @@ Per-cell part numbers continue past existing `*_backfill_*.parquet`.
 """
 
 import argparse
+import sys
 import functools
 import gc
 import glob
@@ -48,6 +49,9 @@ import duckdb
 import orjson
 import polars as pl
 from tqdm import tqdm
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tools'))
+import photo_moves  # noqa: E402  (2026 drive reorganization: moved cells)
 
 import batch_chunks_mp_api as bc
 import coverage_audit as ca
@@ -216,7 +220,8 @@ def have_ids(have_dirs, cell):
     """
     ids = set()
     for root in have_dirs:
-        d = os.path.join(root, cell, 'ground_animal_images')
+        d = os.path.join(photo_moves.cell_root(root, cell), cell,
+                         'ground_animal_images')
         try:
             with os.scandir(d) as it:
                 for e in it:
@@ -355,7 +360,8 @@ def backfill_parent(parent,
         Images go under ``--image-dir`` (falling back to ``--out-dir``), so jpgs
         can live on a different drive than the parquets.
         """
-        idir = os.path.join(args.image_dir or args.out_dir, cell)
+        base = args.image_dir or args.out_dir
+        idir = os.path.join(photo_moves.cell_root(base, cell), cell)
         img_dir = os.path.join(idir, 'ground_animal_images')
         os.makedirs(img_dir, exist_ok=True)
         ledger = os.path.join(idir, f'validated_images_{cell}.txt')
@@ -510,7 +516,8 @@ def download_only(args):
             cell = os.path.basename(os.path.dirname(pq))
             if args.region and not cell.startswith(args.region + '_'):
                 continue
-            img_dir = os.path.join(img_root, cell, 'ground_animal_images')
+            img_dir = os.path.join(photo_moves.cell_root(img_root, cell), cell,
+                                   'ground_animal_images')
             have = have_ids(tuple(args.have_dir), cell)
             try:
                 df = pl.read_parquet(
