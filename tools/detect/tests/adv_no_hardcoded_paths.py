@@ -111,6 +111,8 @@ EXTRA = (
     # The native-resolution tile dataset build and its check (2026-12-08).
     'tools/detect/build_dogdet_tiles.py',
     'tools/detect/tests/adv_dogdet_tiles.py',
+    'tools/detect/build_dogdet_animals.py',
+    'tools/detect/tests/adv_dogdet_animals.py',
 )
 
 # '.js' IS NOT HERE, deliberately. It used to be, and it took ten tracked
