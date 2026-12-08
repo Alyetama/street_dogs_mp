@@ -104,6 +104,13 @@ EXTRA = (
     'tools/detect/docker/train.py',
     'tools/detect/docker/recipe.yaml',
     'tools/detect/docker/README.md',
+    'tools/detect/docker/recipe_cloud.yaml',
+    'tools/detect/docker/search_r1.yaml',
+    'tools/detect/docker/search.py',
+    'tools/detect/docker/score.py',
+    # The native-resolution tile dataset build and its check (2026-12-08).
+    'tools/detect/build_dogdet_tiles.py',
+    'tools/detect/tests/adv_dogdet_tiles.py',
 )
 
 # '.js' IS NOT HERE, deliberately. It used to be, and it took ten tracked
@@ -216,6 +223,9 @@ MUST_NOT_TRACK = (
     'data/dashboard/accounts.db-wal',
     'data/dashboard/accounts.db-shm',
     'data/dashboard/session.key',
+    # The training image's local env file: a bucket, and once filled in, the
+    # storage keys.
+    'tools/detect/docker/train.env',
 )
 
 
