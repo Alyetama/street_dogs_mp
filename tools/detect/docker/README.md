@@ -80,6 +80,66 @@ Mount a volume at `/workspace` so a restart reuses the unpacked dataset.
 **Shared memory:** dataloader workers need more than Docker's 64 MB default;
 pass `--shm-size 16g` or `--ipc host`.
 
+## Recipes
+
+`RECIPE` picks the starting hyperparameters:
+
+| File | What it is |
+|---|---|
+| `recipe.yaml` (default) | the promoted detector's own recipe, as trained on a 16 GB GPU |
+| `recipe_cloud.yaml` | the large-GPU baseline: real batch size, MuSGD at 0.01, 60 epochs, full warmup; its header says what changed and why |
+
+`DATA_YAML` picks another training list of the same dataset. A tile dataset
+ships `dataset.yaml` (tiles + whole frames), `dataset_train_tiles.yaml`,
+`dataset_train_full.yaml` and `dataset_train_allbg.yaml`.
+
+## Hyperparameter search
+
+`search.py` runs every trial of a rung file, one per GPU at a time, and
+prints a table ranked on val. Each trial is an ordinary run named
+`<rung>_<trial>`, so a stopped container continues the rung when restarted.
+
+```bash
+docker run --gpus all --shm-size 32g --env-file train.env \
+  -e WEIGHTS_PROMOTED=store:<bucket>/<prefix>/<dataset>/weights/<promoted>.pt \
+  -e WEIGHTS_L=store:<bucket>/<prefix>/<dataset>/weights/yolo26l.pt \
+  -v /path/on/host:/workspace \
+  --entrypoint python <image> /opt/dogdet/search.py /opt/dogdet/search_r1.yaml
+```
+
+`search_r1.yaml` changes one thing at a time against the base: start
+weights, optimizer and rate, augmentation, image size, loss weights, the
+training list, and model size. A short run ranks choices; it does not
+predict the final score, and a difference of about a point is noise. The
+winners are combined by hand into the next rung file.
+
+## Scoring on the frozen tests
+
+`score.py` runs weights over the test frames the way a sweep could: the
+whole frame at 1280 (today's sweep), 1920 and 2560, and native-resolution
+tiles. It reports dogs found by size, false boxes per frame, and how many
+human-rejected boxes are still drawn, with intervals.
+
+```bash
+docker run --gpus all --env-file train.env \
+  -e TESTS_URI=store:<bucket>/<prefix>/<tests>/<tests>.tar \
+  -v /path/on/host:/workspace --entrypoint python <image> \
+  /opt/dogdet/score.py score --weights /workspace/runs/<run>/weights/best.pt \
+  --out /workspace/scores/<run>.json --upload
+
+... /opt/dogdet/score.py compare scores/<promoted>.json scores/<run>.json
+```
+
+## The model has to run where the sweep runs
+
+Training size does not change what prediction needs: a model trained on an
+80 GB GPU runs on the 16 GB one. What does change it is the model size and
+the sweep resolution, so a candidate is not chosen on score alone. Before a
+model is picked, its `best.pt` is exported to a TensorRT engine on the
+prediction machine and timed there at each candidate resolution; a
+(model, resolution) pair that cannot finish the sweep in acceptable time is
+out, whatever it scored.
+
 ## After training
 
 The run directory holds `weights/best.pt`, `weights/last.pt`, `args.yaml` and

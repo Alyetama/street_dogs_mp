@@ -1,0 +1,40 @@
+# Hyperparameter search, rung 1: one change at a time against a base, each
+# trained for a short schedule on the same data and ranked on the same val.
+# The winners are combined by hand into rung 2 -- a short run ranks choices,
+# it does not predict the final score.
+#
+#   docker run ... --entrypoint python <image> /opt/dogdet/search.py \
+#       /opt/dogdet/search_r1.yaml
+#
+# A trial is {args: ultralytics overrides, env: container variables}.
+# ${NAME} in a value is read from the container's environment.
+rung: r1
+recipe: recipe_cloud.yaml
+# every trial: a short schedule keeps its shape (warmup, mosaic off at the end)
+base:
+  args: {epochs: 12, patience: 100, warmup_epochs: 1.0, close_mosaic: 2}
+trials:
+  base: {}
+  # where it starts: COCO weights (base) or the promoted detector
+  init_promoted: {env: {WEIGHTS: "${WEIGHTS_PROMOTED}"}}
+  # optimizer and rate
+  sgd_010: {args: {optimizer: SGD, lr0: 0.01, momentum: 0.937}}
+  sgd_003: {args: {optimizer: SGD, lr0: 0.003, momentum: 0.937}}
+  musgd_005: {args: {lr0: 0.005}}
+  adamw: {args: {optimizer: AdamW, lr0: 0.0007, momentum: 0.9}}
+  cosine: {args: {cos_lr: true}}
+  # what the model is shown
+  mosaic_05: {args: {mosaic: 0.5}}
+  scale_09: {args: {scale: 0.9}}
+  multiscale: {args: {multi_scale: 0.25}}
+  mixup_01: {args: {mixup: 0.1}}
+  imgsz_1536: {args: {imgsz: 1536}}
+  # loss weights: more weight on finding the dog than on the box's fit
+  cls_10: {args: {cls: 1.0}}
+  box_50: {args: {box: 5.0}}
+  # the data itself
+  data_tiles_only: {env: {DATA_YAML: dataset_train_tiles.yaml}}
+  data_full_only: {env: {DATA_YAML: dataset_train_full.yaml}}
+  data_all_backgrounds: {env: {DATA_YAML: dataset_train_allbg.yaml}}
+  # a smaller model, for a faster sweep on the prediction machine
+  model_l: {env: {WEIGHTS: "${WEIGHTS_L}"}}

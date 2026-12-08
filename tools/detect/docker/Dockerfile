@@ -21,7 +21,7 @@ RUN apt-get update \
 # The version the promoted detector was trained and exported with.
 RUN pip install ultralytics==8.4.115 comet_ml
 
-COPY recipe.yaml train.py /opt/dogdet/
+COPY recipe.yaml recipe_cloud.yaml search_r1.yaml train.py search.py score.py /opt/dogdet/
 
 WORKDIR /workspace
 ENTRYPOINT ["python", "/opt/dogdet/train.py"]

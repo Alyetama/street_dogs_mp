@@ -14,6 +14,10 @@ image itself carries no bucket, path or credential:
                 every SYNC_MINUTES (default 30) and at the end. With RUN_NAME
                 set to a run already there, training resumes from its last.pt.
   RUN_NAME      run directory name (default <dataset>_<UTC time>).
+  RECIPE        which recipe file of this image to start from (default
+                recipe.yaml, the promoted detector's; recipe_cloud.yaml is
+                the large-GPU baseline).
+  DATA_YAML     another yaml of the same dataset (default dataset.yaml).
   DATA_DIR      where the dataset is unpacked (default /workspace/data).
   KEEP_TAR      1 keeps the downloaded tar after unpacking (default 0).
 
@@ -89,8 +93,19 @@ def sha256(path):
 
 
 def find_yaml(data_dir):
+    """The dataset.yaml of the dataset DATASET_URI names, when it is already
+    unpacked; with no URI, the only dataset there."""
+    uri = os.environ.get('DATASET_URI')
+    if uri:
+        name = os.path.basename(uri)
+        name = name[:-4] if name.endswith('.tar') else name
+        one = os.path.join(data_dir, name, 'dataset.yaml')
+        return one if os.path.exists(one) else None
     hits = sorted(glob.glob(os.path.join(data_dir, '*', 'dataset.yaml'))
                   + glob.glob(os.path.join(data_dir, 'dataset.yaml')))
+    if len(hits) > 1:
+        raise SystemExit('%s holds %d datasets: name one with DATASET_URI'
+                         % (data_dir, len(hits)))
     return hits[0] if hits else None
 
 
@@ -129,24 +144,37 @@ def get_dataset(data_dir):
     return have
 
 
-def write_yaml(src):
-    """dataset.yaml with an absolute path: ultralytics resolves a relative
-    one against its own datasets dir, not against the yaml."""
+def write_yaml(src, tag='run'):
+    """The dataset's yaml with an absolute path: ultralytics resolves a
+    relative one against its own datasets dir, not against the yaml.
+
+    DATA_YAML picks another yaml of the same dataset (a tile set ships one
+    per training list); a split is a directory or a text file of images."""
     root = os.path.dirname(src)
+    pick = os.environ.get('DATA_YAML')
+    if pick:
+        src = os.path.join(root, pick)
+        if not os.path.exists(src):
+            raise SystemExit('DATA_YAML %s is not in %s' % (pick, root))
     with open(src) as f:
         data = yaml.safe_load(f)
     data['path'] = root
+    n = {}
     for split in ('train', 'val'):
-        if not os.path.isdir(os.path.join(root, data[split])):
-            raise SystemExit('dataset split missing: %s'
-                             % (os.path.join(root, data[split]),))
-    out = os.path.join(WORK, 'dataset.yaml')
+        p = os.path.join(root, data[split])
+        if os.path.isdir(p):
+            n[split] = len(os.listdir(p))
+        elif os.path.isfile(p):
+            with open(p) as f:
+                n[split] = sum(1 for line in f if line.strip())
+        else:
+            raise SystemExit('dataset split missing: %s' % (p,))
+    out = os.path.join(WORK, 'dataset_%s.yaml' % tag)
     with open(out, 'w') as f:
         yaml.safe_dump(data, f, sort_keys=False)
-    n = {s: len(os.listdir(os.path.join(root, data[s])))
-         for s in ('train', 'val')}
-    log('dataset %s: %d train, %d val images' % (os.path.basename(root),
-                                                  n['train'], n['val']))
+    log('dataset %s (%s): %d train, %d val images' % (
+        os.path.basename(root), os.path.basename(src), n['train'],
+        n['val']))
     return out, os.path.basename(root)
 
 
@@ -222,16 +250,19 @@ def main():
     os.environ.setdefault('COMET_PROJECT_NAME', 'dogdetection')
 
     data_dir = os.environ.get('DATA_DIR', os.path.join(WORK, 'data'))
-    data_yaml, ds_id = write_yaml(get_dataset(data_dir))
+    src_yaml = get_dataset(data_dir)
+    name = os.environ.get('RUN_NAME') or '%s_%s' % (
+        os.path.basename(os.path.dirname(src_yaml)),
+        datetime.datetime.utcnow().strftime('%Y%m%d-%H%M'))
+    data_yaml, ds_id = write_yaml(src_yaml, tag=name)
 
-    with open(os.path.join(HERE, 'recipe.yaml')) as f:
+    recipe = os.environ.get('RECIPE', 'recipe.yaml')
+    with open(os.path.join(HERE, recipe)) as f:
         params = yaml.safe_load(f)
+    log('recipe %s' % (recipe,))
     params.update(overrides(sys.argv[1:]))
     for k in ('data', 'project', 'name', 'exist_ok', 'resume'):
         params.pop(k, None)
-
-    name = os.environ.get('RUN_NAME') or '%s_%s' % (
-        ds_id, datetime.datetime.utcnow().strftime('%Y%m%d-%H%M'))
     run_dir = os.path.join(RUNS, name)
 
     from ultralytics import YOLO, settings

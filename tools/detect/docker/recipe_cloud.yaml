@@ -1,0 +1,52 @@
+# Large-GPU baseline for the detector, set from what the promoted run did
+# wrong rather than copied from it. Any key can be overridden on the command
+# line (`docker run ... lr0=0.005`) or by a search trial.
+#
+# What changed from recipe.yaml, and why:
+#   batch      2 -> as many as the GPU holds. At 2, BatchNorm saw two images
+#              a step. 0.8 = ultralytics AutoBatch to 80% of GPU memory
+#              (one GPU only; give an integer for several GPUs).
+#   optimizer  SGD at lr0 0.002 -> MuSGD at 0.01, what ultralytics picks for
+#              YOLO26 on a long run. The low rate cost recall in November
+#              (the control run trailed the model it started from). Named
+#              here rather than left on `auto`, because `auto` switches to
+#              AdamW on a short run and a search rung would then test a
+#              different optimizer than the final run uses.
+#   epochs     25 -> 60, warmup 1 -> 3, lrf 0.05 -> 0.01, close_mosaic
+#              5 -> 10: a full schedule from pretrained weights, not a short
+#              fine-tune of a fine-tune.
+#   start      WEIGHTS should be the COCO-pretrained yolo26x.pt.
+epochs: 60
+patience: 60
+imgsz: 1280
+batch: 0.8
+nbs: 64
+workers: 16
+optimizer: MuSGD
+lr0: 0.01
+lrf: 0.01
+momentum: 0.9
+weight_decay: 0.0005
+warmup_epochs: 3.0
+warmup_momentum: 0.8
+warmup_bias_lr: 0.1
+cos_lr: false
+close_mosaic: 10
+single_cls: true
+amp: true
+seed: 0
+deterministic: true
+cache: false
+box: 7.5
+cls: 0.5
+dfl: 1.5
+hsv_h: 0.015
+hsv_s: 0.7
+hsv_v: 0.4
+degrees: 0.0
+translate: 0.1
+scale: 0.5
+fliplr: 0.5
+mosaic: 1.0
+mixup: 0.0
+multi_scale: 0.0
