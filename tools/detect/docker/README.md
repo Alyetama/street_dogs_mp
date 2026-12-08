@@ -22,6 +22,23 @@ docker tag dogdet-train:8.4.115 <registry>/<user>/dogdet-train:8.4.115
 docker push <registry>/<user>/dogdet-train:8.4.115
 ```
 
+The tag is the ultralytics version; a rebuild of the same version with
+other changes adds `-r2`, `-r3`, ... (`8.4.115-r2` added the shell tools
+below). A machine already running an older tag is not affected.
+
+## Working on the machine
+
+For a rented machine reached over SSH the image carries a few comforts:
+
+- `zsh` with Oh My Zsh is root's login shell.
+- `tmux` with Oh My Tmux (prefix `Ctrl-b` or `Ctrl-a`), so a run survives a
+  dropped connection.
+- `nvtop` for the GPU and `btop` for CPU, memory and disk.
+
+Both shell configurations are pinned to a commit in the Dockerfile. The
+entrypoint is unchanged: `docker run <image>` still starts training, and the
+scripts under `/opt/dogdet` do not depend on the shell.
+
 ## Data layout in object storage
 
 ```
