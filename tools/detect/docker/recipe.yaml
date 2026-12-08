@@ -1,0 +1,50 @@
+# The promoted detector's training recipe (dogdet_20261104_77b733_20261104-1708,
+# ultralytics 8.4.115), minus everything that names a path or a machine.
+# Any key can be overridden on the command line: `docker run ... epochs=40`.
+#
+# batch: the local run used 2 because its GPU had 16 GB. -1 lets ultralytics
+# pick the largest batch that fits (single GPU only; set an explicit batch for
+# several GPUs). nbs 64 accumulates gradients to an effective batch of 64
+# either way, so lr0 stays valid.
+epochs: 25
+patience: 25
+imgsz: 1280
+batch: -1
+nbs: 64
+workers: 8
+optimizer: SGD
+lr0: 0.002
+lrf: 0.05
+momentum: 0.937
+weight_decay: 0.0005
+warmup_epochs: 1.0
+warmup_momentum: 0.8
+warmup_bias_lr: 0.0
+cos_lr: false
+close_mosaic: 5
+single_cls: true
+amp: true
+seed: 0
+deterministic: true
+cache: false
+iou: 0.7
+max_det: 300
+box: 7.5
+cls: 0.5
+dfl: 1.5
+hsv_h: 0.015
+hsv_s: 0.7
+hsv_v: 0.4
+degrees: 0.0
+translate: 0.1
+scale: 0.5
+shear: 0.0
+perspective: 0.0
+flipud: 0.0
+fliplr: 0.5
+mosaic: 1.0
+mixup: 0.0
+cutmix: 0.0
+copy_paste: 0.0
+auto_augment: randaugment
+erasing: 0.4

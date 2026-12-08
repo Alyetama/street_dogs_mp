@@ -97,6 +97,13 @@ EXTRA = (
     # (2026-11-22). New, so `git add -f`.
     'tools/detect/train_leash_vit.py',
     'tools/detect/tests/adv_train_leash_vit.py',
+    # The cloud-GPU detector training image (2026-12-08). It is the one place
+    # a bucket name or endpoint would be tempting to bake in, so it is
+    # scanned before it ever ships. New, so `git add -f`.
+    'tools/detect/docker/Dockerfile',
+    'tools/detect/docker/train.py',
+    'tools/detect/docker/recipe.yaml',
+    'tools/detect/docker/README.md',
 )
 
 # '.js' IS NOT HERE, deliberately. It used to be, and it took ten tracked
