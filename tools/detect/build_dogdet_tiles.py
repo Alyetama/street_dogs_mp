@@ -41,7 +41,6 @@ import collections
 import glob
 import hashlib
 import json
-import math
 import os
 import random
 import sys
